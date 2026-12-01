@@ -1,33 +1,33 @@
-# Submitted: https://github.com/NousResearch/hermes-agent/pull/159051
+# Submitted: https://github.com/NousResearch/hermes-agent/pull/159051 (0.1.0)
+# Update PR: NousResearch/hermes-agent pin bump 0.1.0 -> 0.2.0 (sha e71ce93).
 # El sha fija el commit publicado; cualquier cambio de código requiere un SHA nuevo.
 name: hermes-quota-live
 repo: https://github.com/fgvilches/hermes-quota-live
-sha: "ccda7f7bfcd81d35a333882b841ea343c7e9f0e2"
+sha: "e71ce9322c42c0c954cc86f69c19052aefd21de1"
 subdir: ""
 title: "Hermes Quota Live"
-description: "Real provider quota (OpenCode Go, OpenRouter, Copilot) inside the Hermes desktop app."
+description: "Real provider quota (DeepSeek, OpenCode Go, OpenRouter, Copilot, Z.ai) inside the Hermes desktop app, showing only the services you have."
 maintainer: "Felipe González"
 tier: community
 category: desktop
 requires_hermes: ">=0.23.0"
-version: "0.1.0"
+version: "0.2.0"
 docs_url: ""
-image: ""
+image: https://raw.githubusercontent.com/fgvilches/hermes-quota-live/e71ce9322c42c0c954cc86f69c19052aefd21de1/docs/screenshots/panel-cuota.png
 screenshots:
-  - https://raw.githubusercontent.com/fgvilches/hermes-quota-live/ccda7f7bfcd81d35a333882b841ea343c7e9f0e2/docs/screenshots/panel-cuota.png
-  - https://raw.githubusercontent.com/fgvilches/hermes-quota-live/ccda7f7bfcd81d35a333882b841ea343c7e9f0e2/docs/screenshots/vista-usado.png
+  - https://raw.githubusercontent.com/fgvilches/hermes-quota-live/e71ce9322c42c0c954cc86f69c19052aefd21de1/docs/screenshots/panel-cuota.png
+  - https://raw.githubusercontent.com/fgvilches/hermes-quota-live/e71ce9322c42c0c954cc86f69c19052aefd21de1/docs/screenshots/vista-usado.png
 readme: true
 platforms: []
 onboarding: false
 default: false
 known_issues:
-  - "The panel UI is Spanish; an English i18n bundle is planned."
+  - "Z.ai shows no card when the API key has no coding plan; no quota is invented."
+  - "DeepSeek exposes only an account balance (USD/CNY), so its card shows an amount with no percentage."
+  - "The GitHub Copilot card reads GitHub's internal copilot_internal/user endpoint with the user's own token."
 capabilities:
   provides_tools: []
   provides_hooks: []
   provides_middleware: []
-  requires_env:
-    - GITHUB_TOKEN
-    - GLM_API_KEY
-    - OPENCODE_GO_API_KEY
-    - OPENROUTER_API_KEY
+  # All provider keys are optional_env in plugin.yaml; no install prompts.
+  requires_env: []

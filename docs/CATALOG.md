@@ -21,15 +21,23 @@ Reglas que ya respeta este plugin: secretos vía Hermes, sin parcheos de core,
 sin `eval`/`new Function` ni imports fuera del SDK en `desktop/plugin.js`,
 superficies públicas únicamente, sin telemetría propia.
 
-Pendiente para una submission prolija: bilingüe en la UI (la interfaz hoy es español),
-screenshots fijados al SHA del release y `description` de catálogo con los providers
-que se consultan.
+Pendiente para una submission prolija: bilingüe en la UI, screenshots fijados al SHA del
+release y `description` de catálogo con los providers que se consultan. (Resuelto en 0.2.0:
+UI en inglés, screenshots y description pinneados al SHA.)
 
 ## Estado actual
 
-El repo público es https://github.com/fgvilches/hermes-quota-live y el borrador del entry está en `docs/catalog-entry.yaml`, fijado al commit `ccda7f7bfcd81d35a333882b841ea343c7e9f0e2`. PR abierto: https://github.com/NousResearch/hermes-agent/pull/159051 (pendiente de revisión de un maintainer).
+El repo público es https://github.com/fgvilches/hermes-quota-live. Entry del catálogo en
+`docs/catalog-entry.yaml`, fijado al commit `e71ce9322c42c0c954cc86f69c19052aefd21de1`
+(versión 0.2.0, con DeepSeek y la selección de servicios).
 
-Regla 11 resuelta: el backend declara `requires_env` en `plugin.yaml` y resuelve las credenciales únicamente con `agent.secret_scope.get_secret()`. No lee `auth.json`, `.env` ni el login de otras CLI.
+- 0.1.0: PR https://github.com/NousResearch/hermes-agent/pull/159051 (mergeado).
+- 0.2.0: PR de bump de SHA en `NousResearch/hermes-agent` (`plugin-catalog/hermes-quota-live.yaml`).
+
+Regla 11 resuelta: el backend declara `optional_env` en `plugin.yaml` y resuelve las
+credenciales únicamente con `agent.secret_scope.get_secret()`. No lee `auth.json`, `.env`
+ni el login de otras CLI. Lo único que escribe es `~/.hermes/quota-live-prefs.json`
+(la selección de servicios del panel), dentro del home del perfil activo.
 
 Referencias:
 - https://hermes-agent.nousresearch.com/docs/developer-guide/plugins/catalog-submission
