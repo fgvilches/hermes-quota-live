@@ -153,8 +153,98 @@ class DirectAdapterTests(unittest.TestCase):
         self.assertIn("no coding plan", card["error"])
         self.assertFalse(card["active"])
 
+    def test_deepseek_reports_balance_without_inventing_a_percentage(self):
+        card = qa.fetch_deepseek(
+            SECRET,
+            opener=opener_for(
+                {
+                    "user/balance": {
+                        "is_available": True,
+                        "balance_infos": [
+                            {
+                                "currency": "USD",
+                                "total_balance": "9.35",
+                                "granted_balance": "0.00",
+                                "topped_up_balance": "9.35",
+                            }
+                        ],
+                    }
+                }
+            ),
+        )
+        self.assertEqual(card["provider"], "deepseek")
+        self.assertTrue(card["active"])
+        window = card["windows"][0]
+        self.assertEqual(window["remaining"], 9.35)
+        self.assertEqual(window["unit"], "USD")
+        self.assertNotIn("limit", window)
+        self.assertNotIn("used", window)
+        self.assertNotIn("remainingPct", window)
+        self.assertIn("topped up 9.35 USD", window["note"])
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_deepseek_keeps_currencies_separate(self):
+        card = qa.fetch_deepseek(
+            SECRET,
+            opener=opener_for(
+                {
+                    "user/balance": {
+                        "is_available": True,
+                        "balance_infos": [
+                            {"currency": "USD", "total_balance": "1.50"},
+                            {"currency": "CNY", "total_balance": "20.00"},
+                        ],
+                    }
+                }
+            ),
+        )
+        self.assertEqual([w["id"] for w in card["windows"]], ["balance_usd", "balance_cny"])
+        self.assertEqual([w["remaining"] for w in card["windows"]], [1.5, 20])
+
+    def test_deepseek_unavailable_account_is_not_active(self):
+        card = qa.fetch_deepseek(
+            SECRET,
+            opener=opener_for(
+                {"user/balance": {"is_available": False, "balance_infos": [{"currency": "USD", "total_balance": "0"}]}}
+            ),
+        )
+        self.assertFalse(card["active"])
+        self.assertEqual(card["windows"][0]["status"], "API calls unavailable")
+
+    def test_copilot_without_subscription_is_reported_not_fabricated(self):
+        card = qa.fetch_copilot(
+            SECRET,
+            opener=opener_for({"copilot_internal/user": {"access_type_sku": "none", "quota_snapshots": {}}}),
+        )
+        self.assertEqual(card["windows"], [])
+        self.assertFalse(card["active"])
+        self.assertIn("no Copilot quota", card["error"])
+
+    def test_provider_status_reports_names_never_values(self):
+        with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "DEEPSEEK_API_KEY" else None):
+            rows = qa.provider_status()
+        self.assertEqual([row["id"] for row in rows], list(qa.PROVIDER_IDS))
+        deepseek = next(row for row in rows if row["id"] == "deepseek")
+        self.assertTrue(deepseek["hasCredential"])
+        self.assertEqual(deepseek["env"], ["DEEPSEEK_API_KEY"])
+        self.assertFalse(next(row for row in rows if row["id"] == "zai")["hasCredential"])
+        self.assertNotIn(SECRET, json.dumps(rows))
+
+    def test_collect_respects_the_enabled_selection(self):
+        opener = opener_for({"user/balance": {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "3"}]}})
+        with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
+            qa, "_workspace_id", lambda: None
+        ):
+            cards, notes = qa.collect_direct_cards(opener=opener, enabled=["deepseek"])
+        self.assertEqual([card["provider"] for card in cards], ["deepseek"])
+        self.assertTrue(any("Direct provider quota: DeepSeek" in note for note in notes))
+
     def test_collect_direct_cards_is_sanitized(self):
         responses = {
+            "user/balance": {
+                "is_available": True,
+                "balance_infos": [{"currency": "USD", "total_balance": "1.00"}],
+            },
             "zen/go/v1/usage": {"usage": {"rolling": {"percent": 5}}},
             "api/v1/key": {"data": {"free_model_daily_requests": {"used": 1, "limit": 50}}},
             "copilot_internal/user": {
@@ -176,8 +266,9 @@ class DirectAdapterTests(unittest.TestCase):
             cards, notes = qa.collect_direct_cards(opener=opener)
         self.assertEqual(
             [card["provider"] for card in cards],
-            ["opencode-go", "openrouter", "copilot", "zai"],
+            ["deepseek", "opencode-go", "openrouter", "copilot", "zai"],
         )
+        self.assertFalse(next(card for card in cards if card["provider"] == "zai")["active"])
         rendered = json.dumps({"cards": cards, "notes": notes})
         self.assertNotIn(SECRET, rendered)
         self.assertTrue(any("Direct provider quota" in note for note in notes))

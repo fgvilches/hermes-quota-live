@@ -34,6 +34,8 @@ const EMPTY = {
   source: 'hermes',
   opencode: { connected: false },
   quota: { cards: [] },
+  providers: [],
+  prefs: { hidden: [], shown: [] },
   analytics: { range: '7d', totalTokens: 0, cacheRead: 0, input: 0, reasoning: 0, output: 0, daily: [], projects: [] },
   models: [],
   notes: []
@@ -54,6 +56,23 @@ function fmt(value) {
   if (abs >= 1e6) return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`
   if (abs >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}K`
   return String(Math.round(n))
+}
+
+/** 9.35 USD -> "$9.35"; 20 CNY -> "20.00 CNY". Balances keep two decimals. */
+function money(value, unit) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '—'
+  const text = Math.abs(n) >= 1000
+    ? n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    : n.toFixed(2)
+  if (unit === 'USD') return `$${text}`
+  return unit ? `${text} ${unit}` : text
+}
+
+/** A balance window has an amount to spend but no plan denominator: never a %. */
+function isBalanceWindow(window) {
+  if (!window || num(window.limit) > 0) return false
+  return Number.isFinite(Number(window.remaining))
 }
 
 /** remainingPct puede venir en 0-100 (contract). Si hay used/limit, se prefiere
@@ -176,6 +195,29 @@ function RangePicker({ value, onChange }) {
 // -- pestaña: Cuota ----------------------------------------------------------
 
 function WindowRow({ window, now, mode }) {
+  if (isBalanceWindow(window)) {
+    return jsxs('div', {
+      className: 'mt-2.5',
+      children: [
+        jsxs('div', {
+          className: 'flex items-baseline justify-between gap-2 text-[0.6875rem]',
+          children: [
+            jsx('span', { className: 'truncate', style: { color: 'var(--ui-text-secondary)' }, children: window.label || 'Balance' }),
+            jsx('span', {
+              className: 'shrink-0 font-semibold tabular-nums',
+              title: 'Remaining balance · no quota denominator',
+              children: money(window.remaining, window.unit)
+            })
+          ]
+        }),
+        jsx('div', {
+          className: 'mt-0.5 text-[0.625rem] leading-relaxed',
+          style: { color: 'var(--ui-text-tertiary)' },
+          children: window.note || 'account balance · no plan denominator'
+        })
+      ]
+    })
+  }
   const free = pctOf(window)
   const p = mode === 'used' ? pctUsed(window) : free
   const status = statusOf(window)
@@ -245,8 +287,6 @@ function QuotaCard({ card, now, mode }) {
 
 function QuotaTab({ data, now, mode, onMode }) {
   const cards = Array.isArray(data.quota?.cards) ? data.quota.cards : []
-  const noQuotaSource = data.source !== 'opencode' && data.source !== 'mixed'
-  const opencodeDown = data.opencode && data.opencode.connected === false
 
   return jsxs('div', { className: 'flex flex-col gap-3', children: [
     jsxs('div', { className: 'flex items-center justify-between gap-2', children: [
@@ -270,19 +310,108 @@ function QuotaTab({ data, now, mode, onMode }) {
         })
       ] })
     ] }),
-    noQuotaSource
-      ? jsx(Empty, { children: jsxs('span', { children: [
-          'No quota source connected. ',
-          opencodeDown && data.opencode.error
-            ? `OpenCode: ${data.opencode.error}. `
-            : 'OpenCode is unavailable. ',
-          'Showing only local Hermes usage (if available).'
-        ] }) })
-      : null,
     cards.length === 0
-      ? jsx(Empty, { children: 'No quota cards yet. Detected accounts will appear here once the backend reports them.' })
+      ? jsx(Empty, { children: 'No quota cards. Add a provider key in Hermes, or open the gear to pick the services you have.' })
       : cards.map(card => jsx(QuotaCard, { key: card.id || card.provider || 'card', card, now, mode }))
   ] })
+}
+
+// -- ajustes: qué servicios tengo ---------------------------------------------
+
+function providerHint(row) {
+  if (!row) return ''
+  const env = Array.isArray(row.env) ? row.env.join(' / ') : ''
+  if (!row.hasCredential) return env ? `no key · ${env}` : 'no key'
+  if (row.detail) return row.detail
+  if (row.active === false) return 'no quota on this account'
+  return 'connected'
+}
+
+function SettingsModal({ rows, busy, onClose, onSave }) {
+  const [selected, setSelected] = useState(() => {
+    const initial = {}
+    for (const row of rows) initial[row.id] = row.enabled !== false
+    return initial
+  })
+  const toggle = (id, value) => setSelected(prev => ({ ...prev, [id]: value }))
+  const enabled = rows.filter(row => selected[row.id] !== false)
+  const hidden = rows.filter(row => selected[row.id] === false).map(row => row.id)
+  // A provider the API answered "no plan/no subscription" for is only kept if
+  // the user leaves it checked: that is the explicit "I do have this" signal.
+  const shown = enabled.filter(row => row.hasCredential && row.active === false).map(row => row.id)
+
+  return jsx('div', {
+    className: 'absolute inset-0 z-30 flex items-center justify-center p-3',
+    style: { background: 'rgba(0, 0, 0, 0.45)' },
+    onClick: event => {
+      if (event.target === event.currentTarget) onClose()
+    },
+    children: jsxs('div', {
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': 'Services with quota',
+      className: 'flex max-h-full w-full flex-col gap-2 overflow-y-auto rounded-xl border p-3 shadow-xl',
+      style: { background: 'var(--ui-bg-elevated)', borderColor: 'var(--ui-stroke-secondary)' },
+      children: [
+        jsxs('div', { className: 'flex items-start justify-between gap-2', children: [
+          jsxs('div', { children: [
+            jsx('div', { className: 'text-xs font-semibold', children: 'Services with quota' }),
+            jsx('div', { className: 'mt-0.5 text-[0.625rem] leading-relaxed', style: { color: 'var(--ui-text-tertiary)' }, children: 'Only checked services are queried and shown.' })
+          ] }),
+          jsx('button', {
+            type: 'button',
+            title: 'Close',
+            'aria-label': 'Close settings',
+            onClick: onClose,
+            className: 'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:text-(--ui-accent)',
+            style: { color: 'var(--ui-text-tertiary)' },
+            children: jsx(icons.X, { size: 12 })
+          })
+        ] }),
+        rows.length === 0
+          ? jsx(Empty, { children: 'No providers reported yet. Refresh first.' })
+          : jsxs('div', { className: 'flex flex-col', children: rows.map(row => jsxs('label', {
+              key: row.id,
+              className: 'flex cursor-pointer items-start gap-2 border-b py-1.5 last:border-b-0',
+              style: { borderColor: 'var(--ui-stroke-secondary)' },
+              children: [
+                jsx('input', {
+                  type: 'checkbox',
+                  className: 'mt-0.5',
+                  checked: selected[row.id] !== false,
+                  onChange: event => toggle(row.id, event.target.checked)
+                }),
+                jsxs('span', { className: 'min-w-0 flex-1', children: [
+                  jsx('span', { className: 'block truncate text-[0.6875rem]', children: row.label || row.id }),
+                  jsx('span', {
+                    className: 'block truncate text-[0.5625rem]',
+                    style: { color: 'var(--ui-text-tertiary)' },
+                    title: providerHint(row),
+                    children: providerHint(row)
+                  })
+                ] })
+              ]
+            })) }),
+        jsxs('div', { className: 'flex items-center justify-end gap-2 pt-1', children: [
+          jsx('button', {
+            type: 'button',
+            onClick: onClose,
+            className: 'rounded px-2 py-1 text-[0.6875rem]',
+            style: { color: 'var(--ui-text-tertiary)', border: '1px solid var(--ui-stroke-secondary)' },
+            children: 'Cancel'
+          }),
+          jsx('button', {
+            type: 'button',
+            disabled: busy,
+            onClick: () => onSave(hidden, shown),
+            className: 'rounded px-2.5 py-1 text-[0.6875rem] font-semibold disabled:opacity-50',
+            style: { background: 'var(--ui-accent)', color: 'var(--ui-text-primary)' },
+            children: busy ? 'Saving…' : 'Save'
+          })
+        ] })
+      ]
+    })
+  })
 }
 
 // -- pestaña: Análisis --------------------------------------------------------
@@ -410,6 +539,7 @@ function InfoRow({ label, value }) {
 
 function AboutTab({ data, gateway }) {
   const notes = Array.isArray(data.notes) ? data.notes : []
+  const providers = Array.isArray(data.providers) ? data.providers : []
   const sourceLabel = { opencode: 'OpenCode', hermes: 'Hermes', mixed: 'Mixed' }[data.source] || String(data.source || '—')
   return jsxs('div', { className: 'flex flex-col gap-3', children: [
     jsxs('div', { children: [
@@ -421,6 +551,16 @@ function AboutTab({ data, gateway }) {
       jsx(InfoRow, { label: 'Hermes gateway', value: gateway || '—' }),
       jsx(InfoRow, { label: 'Updated', value: data.generatedAt ? clock(data.generatedAt) : '—' })
     ] }),
+    providers.length > 0
+      ? jsxs('div', { children: [
+          jsx(SectionTitle, { children: 'Services' }),
+          providers.map(row => jsx(InfoRow, {
+            key: row.id,
+            label: row.label || row.id,
+            value: `${row.enabled === false ? 'hidden' : 'on'} · ${providerHint(row)}`
+          }))
+        ] })
+      : null,
     notes.length > 0
       ? jsxs('div', { children: [
           jsx(SectionTitle, { children: 'Backend notes' }),
@@ -444,6 +584,7 @@ function QuotaPane({ ctx }) {
   const [pctMode, setPctMode] = useState('used')
   const [now, setNow] = useState(() => Date.now())
   const [busy, setBusy] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const qc = useQueryClient()
   const gateway = useValue(host.state.gateway)
 
@@ -460,8 +601,19 @@ function QuotaPane({ ctx }) {
     retry: 1,
     refetchOnWindowFocus: false
   })
+  const services = useQuery({
+    queryKey: [ID, 'providers'],
+    queryFn: () => ctx.rest('/providers'),
+    enabled: settingsOpen,
+    staleTime: 15000,
+    retry: 1,
+    refetchOnWindowFocus: false
+  })
   const data = snap.data || EMPTY
   const generatedAt = data.generatedAt ? clock(data.generatedAt) : '—'
+  const providerRows = Array.isArray(services.data?.providers) && services.data.providers.length
+    ? services.data.providers
+    : (Array.isArray(data.providers) ? data.providers : [])
 
   const refresh = async () => {
     if (busy) return
@@ -481,7 +633,26 @@ function QuotaPane({ ctx }) {
     }
   }
 
-  return jsxs('div', { className: 'flex h-full flex-col gap-3 overflow-y-auto p-3 text-sm', children: [
+  const savePrefs = async (hidden, shown) => {
+    setBusy(true)
+    try {
+      await ctx.rest('/prefs', { method: 'POST', body: { hidden, shown } })
+      await qc.invalidateQueries({ queryKey: [ID] })
+      haptic('tap')
+      setSettingsOpen(false)
+    } catch (error) {
+      if (typeof host.notifyError === 'function') {
+        host.notifyError(error, 'Could not save the services selection')
+      } else {
+        host.notify({ kind: 'error', message: `Could not save the services selection: ${error?.message || error}` })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return jsxs('div', { className: 'relative h-full', children: [
+    jsxs('div', { className: 'flex h-full flex-col gap-3 overflow-y-auto p-3 text-sm', children: [
     jsxs('div', { className: 'flex items-center justify-between gap-2', children: [
       jsx('div', { className: 'inline-flex flex-wrap gap-0.5 rounded-md p-0.5', style: { background: 'var(--ui-stroke-secondary)' },
         children: TABS.map(t => jsx('button', {
@@ -496,16 +667,30 @@ function QuotaPane({ ctx }) {
           children: t.label
         }))
       }),
-      jsx('button', {
-        type: 'button',
-        title: 'Refresh now',
-        'aria-label': 'Refresh now',
-        disabled: busy || Boolean(snap.isFetching),
-        onClick: refresh,
-        className: 'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:text-(--ui-accent) disabled:opacity-50',
-        style: { color: 'var(--ui-text-tertiary)' },
-        children: jsx(icons.RefreshCw, { size: 13, className: busy || snap.isFetching ? 'animate-spin' : undefined })
-      })
+      jsxs('div', { className: 'flex shrink-0 items-center gap-0.5', children: [
+        jsx('button', {
+          type: 'button',
+          title: 'Choose the services you have',
+          'aria-label': 'Choose the services you have',
+          onClick: () => {
+            haptic('tap')
+            setSettingsOpen(true)
+          },
+          className: 'inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:text-(--ui-accent)',
+          style: { color: 'var(--ui-text-tertiary)' },
+          children: jsx(icons.Settings, { size: 13 })
+        }),
+        jsx('button', {
+          type: 'button',
+          title: 'Refresh now',
+          'aria-label': 'Refresh now',
+          disabled: busy || Boolean(snap.isFetching),
+          onClick: refresh,
+          className: 'inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors hover:text-(--ui-accent) disabled:opacity-50',
+          style: { color: 'var(--ui-text-tertiary)' },
+          children: jsx(icons.RefreshCw, { size: 13, className: busy || snap.isFetching ? 'animate-spin' : undefined })
+        })
+      ] })
     ] }),
     jsxs('div', {
       className: 'flex items-center justify-between gap-2 text-[0.625rem]',
@@ -535,6 +720,15 @@ function QuotaPane({ ctx }) {
             : tab === 'models'
               ? jsx(ModelsTab, { data, range, onRange: setRange })
               : jsx(AboutTab, { data, gateway })
+    ] }),
+    settingsOpen
+      ? jsx(SettingsModal, {
+          rows: providerRows,
+          busy,
+          onClose: () => setSettingsOpen(false),
+          onSave: savePrefs
+        })
+      : null
   ] })
 }
 
@@ -553,9 +747,16 @@ function QuotaChip({ ctx }) {
   const cards = Array.isArray(data.quota?.cards) ? data.quota.cards : []
   const values = cards.flatMap(c => Array.isArray(c.windows) ? c.windows.map(pctUsed) : []).filter(v => v !== null)
   const top = values.length ? Math.max(...values) : null
-  const label = top === null ? 'Usage —' : `Usage ${Math.round(top)}%`
+  const balance = cards
+    .flatMap(c => (Array.isArray(c.windows) ? c.windows : []).filter(isBalanceWindow))
+    .find(window => num(window.remaining) > 0) || null
+  const label = top !== null
+    ? `Usage ${Math.round(top)}%`
+    : balance ? money(balance.remaining, balance.unit) : 'Usage —'
   const tip = top === null
-    ? `No quota data (source: ${data.source || '—'}). Click to open Quota & Usage.`
+    ? (balance
+        ? `${balance.label || 'Balance'}: ${money(balance.remaining, balance.unit)} · ${cards.length} provider(s). Click to open Quota & Usage.`
+        : `No quota data (source: ${data.source || '—'}). Click to open Quota & Usage.`)
     : `Highest use: ${Math.round(top)}% · ${cards.length} provider(s). Click to open Quota & Usage.`
 
   return jsx(Tip, { label: tip, children: jsx('button', {

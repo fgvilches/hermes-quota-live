@@ -1,10 +1,13 @@
 """Direct provider quota adapters for the Hermes quota panel.
 
 Credentials are resolved exclusively through Hermes' secret resolver for the
-variables declared in plugin.yaml (requires_env). No credential-store files,
+variables declared in plugin.yaml (optional_env). No credential-store files,
 .env files, or another tool's login are ever read. Each provider's official
 HTTPS API is called and the answer is mapped to the panel's card contract.
 No secret is logged, persisted, or sent to a third party.
+
+A provider is only probed when it has a credential AND the user has not
+disabled it in the panel's settings (see ``enabled`` in ``collect_direct_cards``).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ except Exception:  # pragma: no cover - fallback for out-of-process imports
     _runtime_get_secret = None
 
 ALLOWED_HOSTS = {
+    "api.deepseek.com",
     "opencode.ai",
     "openrouter.ai",
     "api.github.com",
@@ -33,13 +37,20 @@ USER_AGENT = "hermes-quota/1.0"
 
 Opener = Callable[..., Any]
 
-
-CREDENTIAL_ENV = {
-    "opencode-go": "OPENCODE_GO_API_KEY",
-    "openrouter": "OPENROUTER_API_KEY",
-    "copilot": "GH_TOKEN",
-    "zai": "GLM_API_KEY",
-}
+#: Single source of truth for the providers the panel knows about. ``env`` lists
+#: the credential names, in priority order; the first non-empty one wins. Only
+#: the NAMES travel to the renderer (never a value), so the settings dialog can
+#: tell the user which variable to set.
+PROVIDERS: Tuple[Dict[str, Any], ...] = (
+    {"id": "deepseek", "label": "DeepSeek", "env": ("DEEPSEEK_API_KEY",)},
+    {"id": "opencode-go", "label": "OpenCode Go", "env": ("OPENCODE_GO_API_KEY",)},
+    {"id": "openrouter", "label": "OpenRouter", "env": ("OPENROUTER_API_KEY",)},
+    {"id": "copilot", "label": "GitHub Copilot", "env": ("GH_TOKEN", "GITHUB_TOKEN")},
+    {"id": "zai", "label": "Z.ai GLM", "env": ("GLM_API_KEY",)},
+)
+PROVIDER_IDS: Tuple[str, ...] = tuple(entry["id"] for entry in PROVIDERS)
+PROVIDER_LABELS: Dict[str, str] = {entry["id"]: entry["label"] for entry in PROVIDERS}
+CREDENTIAL_ENV: Dict[str, Tuple[str, ...]] = {entry["id"]: entry["env"] for entry in PROVIDERS}
 
 
 def _text(value: Any) -> Optional[str]:
@@ -74,13 +85,25 @@ def _secret(name: str) -> Optional[str]:
 
 
 def credential(provider: str) -> Optional[str]:
-    name = CREDENTIAL_ENV.get(provider)
-    if not name:
-        return None
-    value = _secret(name)
-    if provider == "copilot" and not value:
-        value = _secret("GITHUB_TOKEN")
-    return value
+    """First configured credential for *provider*, or None."""
+    for name in CREDENTIAL_ENV.get(provider, ()):
+        value = _secret(name)
+        if value:
+            return value
+    return None
+
+
+def provider_status() -> List[Dict[str, Any]]:
+    """Which providers have a credential configured (names only, never values)."""
+    return [
+        {
+            "id": entry["id"],
+            "label": entry["label"],
+            "env": list(entry["env"]),
+            "hasCredential": bool(credential(entry["id"])),
+        }
+        for entry in PROVIDERS
+    ]
 
 
 def _workspace_id() -> Optional[str]:
@@ -122,18 +145,28 @@ def _window(
     used: Any = None,
     limit: Any = None,
     remaining_pct: Any = None,
+    remaining: Any = None,
     unit: Any = None,
     reset_at: Any = None,
     status: Any = None,
+    note: Any = None,
 ) -> Dict[str, Any]:
+    """One quota window.
+
+    Windows normally carry ``used``/``limit`` (plus ``remainingPct``). A window
+    with no denominator (an account balance) carries ``remaining`` in ``unit``
+    instead: the panel renders the amount and no percentage, never a fake ratio.
+    """
     result: Dict[str, Any] = {"id": wid, "label": label}
     for key, value in (
         ("used", _num(used)),
         ("limit", _num(limit)),
         ("remainingPct", _num(remaining_pct)),
+        ("remaining", _num(remaining)),
         ("unit", _text(unit)),
         ("resetAt", _text(reset_at)),
         ("status", _text(status)),
+        ("note", _text(note)),
     ):
         if value is not None:
             result[key] = value
@@ -166,6 +199,53 @@ def _iso_from_ms(value: Any) -> Optional[str]:
         return None
 
 
+def fetch_deepseek(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
+    """Account balance of a direct DeepSeek key.
+
+    GET https://api.deepseek.com/user/balance is the only official quota-shaped
+    endpoint DeepSeek exposes: a balance, with no plan denominator and no
+    per-key spending window. Each currency becomes one balance window; balances
+    of different currencies are never added together.
+    """
+    payload = _get_json("https://api.deepseek.com/user/balance", token, opener=opener)
+    available = payload.get("is_available")
+    infos = payload.get("balance_infos")
+    windows: List[Dict[str, Any]] = []
+    for row in infos if isinstance(infos, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        currency = _text(row.get("currency"))
+        total = _num(row.get("total_balance"))
+        if currency not in ("USD", "CNY") or total is None:
+            continue
+        parts = []
+        granted = _num(row.get("granted_balance"))
+        topped = _num(row.get("topped_up_balance"))
+        if granted is not None:
+            parts.append("granted %.2f %s" % (granted, currency))
+        if topped is not None:
+            parts.append("topped up %.2f %s" % (topped, currency))
+        windows.append(
+            _window(
+                "balance_%s" % currency.lower(),
+                "%s balance" % currency,
+                remaining=total,
+                unit=currency,
+                status="available" if available is not False else "API calls unavailable",
+                note=" · ".join(parts) or "account balance · no plan denominator",
+            )
+        )
+    if not windows:
+        return _card(
+            "deepseek",
+            "DeepSeek",
+            [],
+            active=False,
+            error="balance endpoint returned no USD/CNY balance",
+        )
+    return _card("deepseek", "DeepSeek", windows, active=available is not False)
+
+
 def fetch_opencode_go(
     token: str, opener: Optional[Opener] = None, workspace: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -176,7 +256,6 @@ def fetch_opencode_go(
     )
     usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else {}
     meters: Mapping[str, Any] = {}
-    workspace = _workspace_id()
     if workspace:
         try:
             status_payload = _get_json(
@@ -282,6 +361,16 @@ def fetch_openrouter(token: str, opener: Optional[Opener] = None) -> Dict[str, A
                 unit="requests",
             )
         )
+    if not windows:
+        # A key with no budget and no free-model allowance has no quota to show;
+        # the card is reported as unusable instead of inventing a limit.
+        return _card(
+            "openrouter",
+            "OpenRouter",
+            [],
+            active=False,
+            error="no budget or free-model allowance on the saved key",
+        )
     return _card("openrouter", "OpenRouter", windows)
 
 
@@ -296,7 +385,7 @@ def fetch_copilot(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]
     snapshots = payload.get("quota_snapshots")
     windows: List[Dict[str, Any]] = []
     if isinstance(snapshots, Mapping):
-        reset = payload.get("quota_reset_date_utc")
+        reset = payload.get("quota_reset_date_utc") or payload.get("quota_reset_at_utc")
         for name, snap in snapshots.items():
             if not isinstance(snap, Mapping) or not snap.get("has_quota"):
                 continue
@@ -316,7 +405,21 @@ def fetch_copilot(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]
                     status=payload.get("copilot_plan"),
                 )
             )
-    return _card("copilot", "GitHub Copilot", windows)
+    if not windows:
+        return _card(
+            "copilot",
+            "GitHub Copilot",
+            [],
+            active=False,
+            error="no Copilot quota on the token's account (%s)" % (_text(payload.get("access_type_sku")) or "no subscription"),
+        )
+    return _card(
+        "copilot",
+        "GitHub Copilot",
+        windows,
+        plan=_text(payload.get("copilot_plan")),
+        account=_text(payload.get("login")),
+    )
 
 
 def fetch_zai(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
@@ -357,7 +460,8 @@ def fetch_zai(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
     return _card("zai", "Z.ai GLM", windows, error=error, active=not error)
 
 
-ADAPTERS = (
+ADAPTERS: Tuple[Tuple[str, str, Callable[..., Dict[str, Any]]], ...] = (
+    ("deepseek", "DeepSeek", fetch_deepseek),
     ("opencode-go", "OpenCode Go", fetch_opencode_go),
     ("openrouter", "OpenRouter", fetch_openrouter),
     ("copilot", "GitHub Copilot", fetch_copilot),
@@ -385,15 +489,21 @@ def _run_adapter(
         return None, "%s: %s" % (label, type(exc).__name__)
 
 
-def collect_direct_cards(opener: Optional[Opener] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+def collect_direct_cards(
+    opener: Optional[Opener] = None, enabled: Optional[Any] = None
+) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Resolve secrets in this context, then fetch providers concurrently.
 
+    ``enabled`` limits the probes to those provider ids (the panel's settings).
     Hermes secret scopes are context-local: worker threads do not inherit them,
     so every credential must be resolved BEFORE the executor starts.
     """
+    wanted = None if enabled is None else {str(item) for item in enabled}
     prepared = []
     try:
         for name, label, fetcher in ADAPTERS:
+            if wanted is not None and name not in wanted:
+                continue
             token = credential(name)
             if not token:
                 continue

@@ -19,6 +19,7 @@ import unittest
 import urllib.error
 import urllib.parse
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fastapi import FastAPI
@@ -186,70 +187,99 @@ def full_responses(version="1.2.3"):
     }
 
 
-class QuotaBackendTests(unittest.TestCase):
-    def setUp(self):
-        api.invalidate_cache()
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.home = Path(self.tmp.name)
-        self.db = self.home / "state.db"
-        self._create_db()
-        self.env_patcher = patch.dict(os.environ, {"HERMES_HOME": str(self.home)})
-        self.env_patcher.start()
-        self.addCleanup(self.env_patcher.stop)
-        (self.home / "auth.json").write_text(
-            json.dumps({"providers": {"x": {"access_token": "SECRET_TEST_TOKEN_DO_NOT_LEAK"}}})
+def create_db(path: Path) -> None:
+    """state.db-shaped fixture: two sessions and three model-usage rows."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, source TEXT, started_at REAL, cwd TEXT,
+                git_repo_root TEXT, display_name TEXT, title TEXT,
+                billing_provider TEXT, last_activity_at REAL
+            );
+            CREATE TABLE session_model_usage (
+                session_id TEXT NOT NULL, model TEXT NOT NULL,
+                billing_provider TEXT NOT NULL DEFAULT '', last_seen REAL,
+                api_call_count INTEGER DEFAULT 0, input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0,
+                cache_write_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0
+            );
+            """
         )
-        app = FastAPI()
-        app.include_router(api.router, prefix=PREFIX)
-        self.client = TestClient(app)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
+            ("s1", "desktop", now - 3600, "/work/alpha", "/work/alpha", "Alpha", "Alpha", "provider-a", now - 3600),
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
+            ("s2", "desktop", now - 40 * 86400, "/work/old", "/work/old", "Old", "Old", "provider-a", now - 40 * 86400),
+        )
+        # recent: 100+20+30+10+5 = 165
+        conn.execute(
+            "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("s1", "model-a", "provider-a", now - 3600, 3, 100, 20, 30, 10, 5),
+        )
+        # recent: 50+10 = 60
+        conn.execute(
+            "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("s1", "model-b", "provider-b", now - 1800, 1, 50, 10, 0, 0, 0),
+        )
+        # outside the 7d window (must appear in lifetime only): 1000
+        conn.execute(
+            "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("s2", "model-a", "provider-a", now - 40 * 86400, 5, 1000, 0, 0, 0, 0),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def setup_fixture(case: Any) -> None:
+    """Temp profile home, stubbed provider credentials and a TestClient for *case*."""
+    api.invalidate_cache()
+    case.tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(case.tmp.cleanup)
+    case.home = Path(case.tmp.name)
+    case.db = case.home / "state.db"
+    case._create_db()
+    case.env_patcher = patch.dict(os.environ, {"HERMES_HOME": str(case.home)})
+    case.env_patcher.start()
+    case.addCleanup(case.env_patcher.stop)
+    (case.home / "auth.json").write_text(
+        json.dumps({"providers": {"x": {"access_token": "SECRET_TEST_TOKEN_DO_NOT_LEAK"}}})
+    )
+    # No live provider API in tests: the credential path is always stubbed.
+    case.direct_patcher = patch.object(
+        api,
+        "load_direct_quota",
+        return_value=(
+            [],
+            [],
+            [
+                {"id": pid, "label": label, "env": ["PROBE_KEY"], "hasCredential": False}
+                for pid, label in api.known_providers()
+            ],
+        ),
+    )
+    case.direct_patcher.start()
+    case.addCleanup(case.direct_patcher.stop)
+    app = FastAPI()
+    app.include_router(api.router, prefix=PREFIX)
+    case.client = TestClient(app)
+
+
+class QuotaBackendTests(unittest.TestCase):
+    home: Path
+    db: Path
+    client: TestClient
+
+    def setUp(self):
+        setup_fixture(self)
 
     def _create_db(self):
-        conn = sqlite3.connect(str(self.db))
-        try:
-            conn.executescript(
-                """
-                CREATE TABLE sessions (
-                    id TEXT PRIMARY KEY, source TEXT, started_at REAL, cwd TEXT,
-                    git_repo_root TEXT, display_name TEXT, title TEXT,
-                    billing_provider TEXT, last_activity_at REAL
-                );
-                CREATE TABLE session_model_usage (
-                    session_id TEXT NOT NULL, model TEXT NOT NULL,
-                    billing_provider TEXT NOT NULL DEFAULT '', last_seen REAL,
-                    api_call_count INTEGER DEFAULT 0, input_tokens INTEGER DEFAULT 0,
-                    output_tokens INTEGER DEFAULT 0, cache_read_tokens INTEGER DEFAULT 0,
-                    cache_write_tokens INTEGER DEFAULT 0, reasoning_tokens INTEGER DEFAULT 0
-                );
-                """
-            )
-            now = time.time()
-            conn.execute(
-                "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
-                ("s1", "desktop", now - 3600, "/work/alpha", "/work/alpha", "Alpha", "Alpha", "provider-a", now - 3600),
-            )
-            conn.execute(
-                "INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
-                ("s2", "desktop", now - 40 * 86400, "/work/old", "/work/old", "Old", "Old", "provider-a", now - 40 * 86400),
-            )
-            # recent: 100+20+30+10+5 = 165
-            conn.execute(
-                "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
-                ("s1", "model-a", "provider-a", now - 3600, 3, 100, 20, 30, 10, 5),
-            )
-            # recent: 50+10 = 60
-            conn.execute(
-                "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
-                ("s1", "model-b", "provider-b", now - 1800, 1, 50, 10, 0, 0, 0),
-            )
-            # outside the 7d window (must appear in lifetime only): 1000
-            conn.execute(
-                "INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
-                ("s2", "model-a", "provider-a", now - 40 * 86400, 5, 1000, 0, 0, 0, 0),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        create_db(self.db)
 
     def test_opencode_full_mapping(self):
         opener = FakeOpener(full_responses())
@@ -295,7 +325,7 @@ class QuotaBackendTests(unittest.TestCase):
             self.assertLessEqual(call["timeout"], 2.0)
             self.assertNotIn("Authorization", call["headers"])
 
-    def test_degradation_uses_real_db_and_no_credentials(self):
+    def test_degradation_uses_real_db_and_no_placeholder_cards(self):
         opener = FakeOpener({})  # everything refused
         snap = api.build_snapshot("7d", force=True, opener=opener, db_path=self.db)
         self.assertEqual(snap["source"], "hermes")
@@ -303,13 +333,8 @@ class QuotaBackendTests(unittest.TestCase):
         self.assertIn("URLError", snap["opencode"]["error"])
         self.assertTrue(any("No quota cards" in note for note in snap["notes"]))
         self.assertTrue(any(note.startswith("Usage/analytics") for note in snap["notes"]))
-        cards = snap["quota"]["cards"]
-        self.assertEqual([c["provider"] for c in cards], ["provider-a", "provider-b"])
-        card = cards[0]
-        self.assertEqual(card["windows"][0]["status"], "no quota source")
-        self.assertNotIn("used", card["windows"][0])
-        self.assertNotIn("limit", card["windows"][0])
-        self.assertFalse(card["active"])
+        # Local usage is analytics, never a quota card: no placeholder noise.
+        self.assertEqual(snap["quota"]["cards"], [])
         analytics = snap["analytics"]
         self.assertEqual(analytics["totalTokens"], 225)  # 165 + 60 real tokens
         self.assertEqual(analytics["input"], 150)
@@ -332,7 +357,7 @@ class QuotaBackendTests(unittest.TestCase):
             conn.close()
         snap = api.build_snapshot("7d", force=True, opener=FakeOpener({}), db_path=self.db)
         # Both rows belong to s1, whose session provider is provider-a.
-        self.assertEqual([c["provider"] for c in snap["quota"]["cards"]], ["provider-a"])
+        self.assertEqual(snap["quota"]["cards"], [])
         self.assertEqual([m["provider"] for m in snap["models"]], ["provider-a", "provider-a"])
 
     def test_lifetime_includes_all_history(self):
@@ -375,6 +400,8 @@ class QuotaBackendTests(unittest.TestCase):
         self.assertIsInstance(snap["analytics"]["projects"], list)
         self.assertIsInstance(snap["models"], list)
         self.assertIsInstance(snap["notes"], list)
+        self.assertIsInstance(snap["providers"], list)
+        self.assertEqual(set(snap["prefs"]), {"hidden", "shown"})
 
     def test_endpoints_and_refresh_bypass_cache(self):
         opener = FakeOpener(full_responses("1"))
@@ -435,12 +462,124 @@ class ProfileSecretScopeTests(unittest.TestCase):
         api.invalidate_cache()
         with patch.object(api, "OQG_ENABLED", False), \
              patch.object(api, "fetch_json", side_effect=AssertionError("OQG no debe consultarse")), \
-             patch.object(api, "call_with_profile_secrets", return_value=([card], [])):
+             patch.object(api, "call_with_profile_secrets", return_value=([card], [], [])):
             snap = api.build_snapshot("7d", force=True)
         self.assertFalse(snap["opencode"]["enabled"])
         self.assertFalse(snap["opencode"]["connected"])
         self.assertNotIn("error", snap["opencode"])
         self.assertEqual(snap["source"], "mixed")
+
+
+class ProviderSelectionTests(unittest.TestCase):
+    """The panel only shows the services the user has."""
+
+    home: Path
+    db: Path
+    client: TestClient
+
+    def setUp(self) -> None:
+        setup_fixture(self)  # same temp profile home, stubbed creds, TestClient
+
+    def _create_db(self) -> None:
+        create_db(self.db)
+
+    def _cards(self):
+        return [
+            {
+                "id": "deepseek",
+                "provider": "deepseek",
+                "label": "DeepSeek",
+                "active": True,
+                "windows": [
+                    {"id": "balance_usd", "label": "USD balance", "remaining": 9.35, "unit": "USD"}
+                ],
+            },
+            {
+                "id": "zai",
+                "provider": "zai",
+                "label": "Z.ai GLM",
+                "active": False,
+                "windows": [],
+                "error": "no coding plan on the saved key",
+            },
+        ]
+
+    def _status(self):
+        return [
+            {"id": "deepseek", "label": "DeepSeek", "env": ["DEEPSEEK_API_KEY"], "hasCredential": True},
+            {"id": "zai", "label": "Z.ai GLM", "env": ["GLM_API_KEY"], "hasCredential": True},
+            {"id": "copilot", "label": "GitHub Copilot", "env": ["GH_TOKEN", "GITHUB_TOKEN"], "hasCredential": False},
+        ]
+
+    def test_card_without_plan_is_hidden_by_default(self):
+        snap = api.build_snapshot(
+            "7d", force=True, opener=FakeOpener({}), db_path=self.db,
+            direct_fetcher=lambda: (self._cards(), [], self._status()),
+        )
+        self.assertEqual([c["provider"] for c in snap["quota"]["cards"]], ["deepseek"])
+        rows = {row["id"]: row for row in snap["providers"]}
+        self.assertFalse(rows["zai"]["active"])
+        self.assertIn("no coding plan", rows["zai"]["detail"])
+        self.assertTrue(rows["deepseek"]["active"])
+        self.assertFalse(rows["copilot"]["hasCredential"])
+        self.assertIn("no credential", rows["copilot"]["detail"])
+
+    def test_forced_provider_keeps_its_card(self):
+        api.save_prefs({"shown": ["zai"]})
+        snap = api.build_snapshot(
+            "7d", force=True, opener=FakeOpener({}), db_path=self.db,
+            direct_fetcher=lambda: (self._cards(), [], self._status()),
+        )
+        self.assertEqual([c["provider"] for c in snap["quota"]["cards"]], ["deepseek", "zai"])
+
+    def test_hidden_provider_is_never_probed(self):
+        seen = {}
+
+        def loader(enabled):
+            seen["enabled"] = list(enabled)
+            return [], [], self._status()
+
+        api.save_prefs({"hidden": ["zai"]})
+        with patch.object(api, "load_direct_quota", side_effect=loader):
+            snap = api.build_snapshot("7d", force=True)
+        self.assertNotIn("zai", seen["enabled"])
+        self.assertIn("deepseek", seen["enabled"])
+        self.assertEqual(snap["prefs"]["hidden"], ["zai"])
+        rows = {row["id"]: row for row in snap["providers"]}
+        self.assertFalse(rows["zai"]["enabled"])
+
+    def test_probe_failure_is_reported_in_the_dialog(self):
+        status = [{"id": "copilot", "label": "GitHub Copilot", "env": ["GH_TOKEN"], "hasCredential": True}]
+        snap = api.build_snapshot(
+            "7d", force=True, opener=FakeOpener({}), db_path=self.db,
+            direct_fetcher=lambda: ([], ["GitHub Copilot: HTTPError"], status),
+        )
+        row = {entry["id"]: entry for entry in snap["providers"]}["copilot"]
+        self.assertTrue(row["hasCredential"])
+        self.assertFalse(row["active"])
+        self.assertIn("HTTPError", row["detail"])
+
+    def test_prefs_are_validated_and_persisted(self):
+        response = self.client.post(
+            PREFIX + "/prefs",
+            json={"hidden": ["zai", "evil", "../../etc/passwd", 7], "shown": ["deepseek", "zai"]},
+        )
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["hidden"], ["zai"])
+        # hidden always wins over shown, unknown ids are dropped
+        self.assertEqual(body["shown"], ["deepseek"])
+        stored = json.loads((self.home / api.PREFS_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(stored, {"hidden": ["zai"], "shown": ["deepseek"]})
+        again = self.client.get(PREFIX + "/providers").json()
+        self.assertEqual(again["hidden"], ["zai"])
+        self.assertTrue(any(row["id"] == "zai" and row["enabled"] is False for row in again["providers"]))
+
+    def test_corrupt_prefs_file_falls_back_to_defaults(self):
+        (self.home / api.PREFS_FILENAME).write_text("not json", encoding="utf-8")
+        self.assertEqual(api.load_prefs(), {"hidden": [], "shown": []})
+        (self.home / api.PREFS_FILENAME).write_text(json.dumps({"hidden": "zai"}), encoding="utf-8")
+        self.assertEqual(api.load_prefs(), {"hidden": [], "shown": []})
 
 
 if __name__ == "__main__":

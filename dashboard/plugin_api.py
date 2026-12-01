@@ -1,18 +1,21 @@
-"""hermes-quota backend: OQG quota/usage snapshot with graceful Hermes fallback.
+"""hermes-quota backend: real provider quota cards plus Hermes usage analytics.
 
 Mounted by Hermes at /api/plugins/hermes-quota/ (dashboard/manifest.json declares
 ``api: plugin_api.py`` and the module exposes a FastAPI ``router``).
 
 Sources, in priority order:
-  * direct provider APIs (OpenCode Go, OpenRouter, Z.ai) using the active
-    profile's secret scope — the primary source of real quota cards;
+  * direct provider APIs (DeepSeek, OpenCode Go, OpenRouter, GitHub Copilot,
+    Z.ai) using the active profile's secret scope — the only source of quota
+    cards;
   * opencode-quota-gui (OQG) on 127.0.0.1:4144, opt-in only (it requires
     OpenCode >=2.0.16 and cannot serve real quota with older CLIs);
   * the active profile's ~/.hermes/state.db (read-only SQLite) for real usage
     analytics/models.
 
-No credential value is read, forwarded or logged. Every number returned comes
-from one of those sources; no value is fabricated.
+Only providers with a credential AND enabled in the panel settings are probed;
+a provider the API answers with "no plan/no subscription" is hidden unless the
+user explicitly keeps it (``shown`` in the prefs file). No credential value is
+read, forwarded or logged, and no value is fabricated.
 """
 
 from __future__ import annotations
@@ -44,14 +47,27 @@ RANGE_KEYS = ("24h", "7d", "30d", "lifetime")
 RANGE_SECONDS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "lifetime": None}
 
 NO_QUOTA_NOTE = (
-    "No quota cards: no provider credentials were resolved. "
-    "Check `requires_env` in plugin.yaml; usage and analytics shown "
-    "come from ~/.hermes/state.db."
+    "No quota cards: no enabled provider with a credential answered. Add a key in "
+    "Hermes' .env or pick the services you actually have with the gear icon; usage "
+    "and analytics shown come from ~/.hermes/state.db."
 )
 DB_NOTE = "Usage/analytics read from ~/.hermes/state.db (real local session data)."
 CACHE_WRITE_NOTE = "totalTokens includes cache_write_tokens; the contract does not expose that category separately."
 UTC_NOTE = "Daily dates are grouped in UTC."
 NO_API_EQUIV_NOTE = "apiEquivalent unavailable without the opencode-quota-gui pricing engine."
+
+#: Fallback when the sibling adapters module cannot be imported (isolated tests).
+FALLBACK_PROVIDERS = (
+    ("deepseek", "DeepSeek"),
+    ("opencode-go", "OpenCode Go"),
+    ("openrouter", "OpenRouter"),
+    ("copilot", "GitHub Copilot"),
+    ("zai", "Z.ai GLM"),
+)
+#: Panel settings: which providers the user keeps. ``hidden`` is never probed;
+#: ``shown`` keeps a provider whose API answered "no plan/no subscription".
+PREFS_FILENAME = "quota-live-prefs.json"
+MAX_PREFS_IDS = 32
 
 #: Test seam. When set, this callable replaces urllib.request.urlopen.
 DEFAULT_OPENER: Optional[Callable[..., Any]] = None
@@ -124,7 +140,7 @@ def state_db_path() -> Path:
     return hermes_home() / "state.db"
 
 
-def call_with_profile_secrets(callback: Callable[[], Tuple[List[Dict[str, Any]], List[str]]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+def call_with_profile_secrets(callback: Callable[[], Any]) -> Any:
     """Run a credential-reading callback under the active profile's secret scope.
 
     Plugin API routes are served outside a conversation turn, so no per-turn
@@ -161,6 +177,135 @@ def call_with_profile_secrets(callback: Callable[[], Tuple[List[Dict[str, Any]],
 
 def invalidate_cache() -> None:
     _CACHE.update(key=None, data=None, expires=0.0)
+
+
+# --- provider registry + panel settings ------------------------------------
+
+def adapters_module() -> Any:
+    """Import the sibling adapters module (package-relative, then path fallback)."""
+    try:
+        from . import quota_adapters as module
+
+        return module
+    except Exception:
+        import importlib
+        import sys
+
+        path = str(Path(__file__).resolve().parent)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+        return importlib.import_module("quota_adapters")
+
+
+def known_providers() -> List[Tuple[str, str]]:
+    """(id, label) for every provider this build knows, adapters first."""
+    try:
+        return [(entry["id"], entry["label"]) for entry in adapters_module().PROVIDERS]
+    except Exception:
+        return list(FALLBACK_PROVIDERS)
+
+
+def prefs_path() -> Path:
+    return hermes_home() / PREFS_FILENAME
+
+
+def _clean_ids(values: Any) -> List[str]:
+    """Keep only known provider ids; anything else is dropped, never trusted."""
+    known = {provider_id for provider_id, _ in known_providers()}
+    if not isinstance(values, list):
+        return []
+    return sorted({value for value in values if isinstance(value, str) and value in known})[:MAX_PREFS_IDS]
+
+
+def load_prefs() -> Dict[str, List[str]]:
+    """Panel settings for this profile. Unreadable/invalid files mean defaults."""
+    data: Dict[str, List[str]] = {"hidden": [], "shown": []}
+    try:
+        raw = json.loads(prefs_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return data
+    if isinstance(raw, dict):
+        data["hidden"] = _clean_ids(raw.get("hidden"))
+        data["shown"] = [pid for pid in _clean_ids(raw.get("shown")) if pid not in data["hidden"]]
+    return data
+
+
+def save_prefs(payload: Mapping[str, Any]) -> Dict[str, List[str]]:
+    """Persist the selection atomically. ``hidden`` always wins over ``shown``."""
+    hidden = _clean_ids(payload.get("hidden"))
+    shown = [pid for pid in _clean_ids(payload.get("shown")) if pid not in hidden]
+    data = {"hidden": hidden, "shown": shown}
+    path = prefs_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+    return data
+
+
+def load_direct_quota(enabled_ids: List[str]) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+    """Cards, notes and per-provider credential state, all in one secret scope.
+
+    Must run inside :func:`call_with_profile_secrets`: both the fetches and the
+    credential presence checks read the profile's secret mapping.
+    """
+    module = adapters_module()
+    cards, notes = module.collect_direct_cards(enabled=enabled_ids)
+    return cards, notes, module.provider_status()
+
+
+def provider_rows(
+    status_rows: List[Dict[str, Any]],
+    cards: List[Dict[str, Any]],
+    prefs: Mapping[str, List[str]],
+    notes: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Merge credential state, last answer and the panel selection per provider."""
+    hidden = set(prefs.get("hidden") or [])
+    shown = set(prefs.get("shown") or [])
+    card_by_provider = {str(card.get("provider")): card for card in cards}
+    label_to_id = {
+        (str(row.get("label")) if row.get("label") else str(row.get("id"))): str(row.get("id"))
+        for row in status_rows
+    }
+    failures: Dict[str, str] = {}
+    for note in notes or []:
+        label, sep, detail = str(note).partition(": ")
+        if not sep:
+            continue
+        provider_id = label_to_id.get(label)
+        if provider_id and provider_id not in card_by_provider:
+            failures.setdefault(provider_id, "probe failed (%s)" % detail[:120])
+    rows: List[Dict[str, Any]] = []
+    for status in status_rows:
+        provider_id = _text(status.get("id"))
+        if not provider_id:
+            continue
+        entry: Dict[str, Any] = {
+            "id": provider_id,
+            "label": _text(status.get("label")) or provider_id,
+            "env": list(status.get("env") or []),
+            "hasCredential": bool(status.get("hasCredential")),
+            "enabled": provider_id not in hidden,
+            "forced": provider_id in shown,
+        }
+        card = card_by_provider.get(provider_id)
+        if card is not None:
+            entry["active"] = card.get("active") is not False
+            detail = _text(card.get("error"))
+            if detail:
+                entry["detail"] = detail[:200]
+        elif provider_id in failures:
+            entry["active"] = False
+            entry["detail"] = failures[provider_id]
+        elif not entry["hasCredential"]:
+            entry["active"] = False
+            entry["detail"] = "no credential (%s)" % (", ".join(entry["env"]) or "unset")
+        rows.append(entry)
+    return rows
 
 
 # --- OQG transport ---------------------------------------------------------
@@ -407,13 +552,15 @@ def read_hermes_usage(
 
     Read-only URI connection, no writes, no credentials. Missing/corrupt DB or
     schema yields an empty dataset plus an explanatory note instead of raising.
+    ``cards`` is always empty: local usage is not a quota, and a placeholder card
+    would be exactly the noise this panel removes.
     """
     range_key = normalize_range(range_key)
     analytics = _empty_analytics(range_key)
     notes: List[str] = []
     path = Path(db_path) if db_path is not None else state_db_path()
     if not path.is_file():
-        return analytics, [], _degraded_cards([]), ["%s not found; empty analytics." % path]
+        return analytics, [], [], ["%s not found; empty analytics." % path]
     now_s = time.time() if now_s is None else now_s
     window = RANGE_SECONDS[range_key]
     since_s = None if window is None else now_s - window
@@ -433,7 +580,7 @@ def read_hermes_usage(
         finally:
             conn.close()
     except Exception as exc:
-        return analytics, [], _degraded_cards([]), ["state.db unreadable (%s); empty analytics." % _err_text(exc)]
+        return analytics, [], [], ["state.db unreadable (%s); empty analytics." % _err_text(exc)]
 
     day_tokens: Dict[str, float] = {}
     models: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -505,7 +652,7 @@ def read_hermes_usage(
     })
     model_rows = sorted(models.values(), key=lambda item: item["tokens"], reverse=True)
     notes = [DB_NOTE, CACHE_WRITE_NOTE, UTC_NOTE, NO_API_EQUIV_NOTE]
-    return analytics, model_rows, _degraded_cards(sorted(providers)), notes
+    return analytics, model_rows, [], notes
 
 
 def _degraded_cards(providers: List[str]) -> List[Dict[str, Any]]:
@@ -571,46 +718,58 @@ def build_snapshot(
     if errors:
         opencode["error"] = " | ".join(errors[:4])[:600]
 
+    prefs = load_prefs()
+    hidden = set(prefs["hidden"])
+    shown = set(prefs["shown"])
+    enabled_ids = [provider_id for provider_id, _ in known_providers() if provider_id not in hidden]
+
+    status_rows: List[Dict[str, Any]] = []
     if direct_fetcher is not None:
-        direct_cards, direct_notes = direct_fetcher()
+        result = direct_fetcher()
+        direct_cards, direct_notes = list(result[0]), list(result[1])
+        status_rows = list(result[2]) if len(result) > 2 else []
     elif opener is None:  # production: use the credentials Hermes already stores
         try:
-            try:
-                from .quota_adapters import collect_direct_cards
-            except Exception:
-                import sys
-                sys.path.insert(0, str(Path(__file__).resolve().parent))
-                from quota_adapters import collect_direct_cards
-            direct_cards, direct_notes = call_with_profile_secrets(collect_direct_cards)
+            direct_cards, direct_notes, status_rows = call_with_profile_secrets(
+                lambda: load_direct_quota(enabled_ids)
+            )
         except Exception as exc:
             direct_cards, direct_notes = [], ["Direct quota: %s" % type(exc).__name__]
+            status_rows = [
+                {"id": provider_id, "label": label, "env": [], "hasCredential": False}
+                for provider_id, label in known_providers()
+            ]
     else:  # offline tests inject their own opener; never call live provider APIs
         direct_cards, direct_notes = [], []
 
-    notes: List[str] = list(direct_notes)
+    # "Show only what I have": a card the API answered with no plan / no
+    # subscription is dropped unless the user forced it in the settings.
+    answered = list(direct_cards)
+    direct_cards = [
+        card
+        for card in direct_cards
+        if str(card.get("provider")) not in hidden
+        and (card.get("active") is not False or str(card.get("provider")) in shown)
+    ]
+    notes: List[str] = [note for note in direct_notes if not note.startswith("Direct provider quota:")]
+    if direct_cards:
+        notes.insert(0, "Direct provider quota: %s." % ", ".join(str(card.get("label")) for card in direct_cards))
+    providers = provider_rows(status_rows, answered, prefs, notes)
     # A single read-only DB query fills exactly the pieces OQG did not provide.
     needs_db = quota is None or home is None or models_payload is None
     if needs_db:
-        hermes_analytics, hermes_models, hermes_cards, hermes_notes = read_hermes_usage(db_path, range_key)
+        hermes_analytics, hermes_models, _hermes_cards, hermes_notes = read_hermes_usage(db_path, range_key)
         notes.extend(hermes_notes)
 
-    if quota is not None:
-        cards = map_quota_cards(quota)
-        if not cards:
-            cards = _degraded_cards([])
-            if not direct_cards:
-                notes.append(NO_QUOTA_NOTE)
-    else:
-        cards = hermes_cards if needs_db else _degraded_cards([])
-        if not direct_cards:
-            notes.append(NO_QUOTA_NOTE)
-
+    cards: List[Dict[str, Any]] = map_quota_cards(quota) if quota is not None else []
     if direct_cards:
         direct_providers = {str(card.get("provider")) for card in direct_cards}
         cards = list(direct_cards) + [
             card for card in cards if str(card.get("provider")) not in direct_providers
         ]
         source = "mixed"
+    if not cards:
+        notes.append(NO_QUOTA_NOTE)
 
     analytics = map_analytics(home, range_key) if home is not None else hermes_analytics
     models = map_models(models_payload, range_key) if models_payload is not None else hermes_models
@@ -624,6 +783,8 @@ def build_snapshot(
         "source": source,
         "opencode": opencode,
         "quota": {"cards": cards},
+        "providers": providers,
+        "prefs": prefs,
         "analytics": analytics,
         "models": models,
         "notes": notes,
@@ -641,10 +802,12 @@ def safe_snapshot(range_key: str, force: bool = False) -> Dict[str, Any]:
             "generatedAt": _iso_now(),
             "source": "hermes",
             "opencode": {"connected": False, "error": _err_text(exc)},
-            "quota": {"cards": _degraded_cards([])},
+            "quota": {"cards": []},
+            "providers": [],
+            "prefs": load_prefs(),
             "analytics": _empty_analytics(normalize_range(range_key)),
             "models": [],
-            "notes": [NO_QUOTA_NOTE, "Error interno del plugin: %s" % _err_text(exc)],
+            "notes": [NO_QUOTA_NOTE, "Plugin internal error: %s" % _err_text(exc)],
         }
 
 
@@ -665,3 +828,45 @@ async def refresh(payload: Optional[Dict[str, Any]] = Body(None)) -> Dict[str, A
     requested = normalize_range(payload.get("range")) if isinstance(payload, dict) else "7d"
     invalidate_cache()
     return safe_snapshot(requested, force=True)
+
+
+def providers_payload() -> Dict[str, Any]:
+    """Provider list for the pane's settings dialog, with the current selection."""
+    try:
+        snap = build_snapshot("7d")
+        rows = snap.get("providers") or []
+    except Exception:
+        rows = provider_rows(
+            [
+                {"id": provider_id, "label": label, "env": [], "hasCredential": False}
+                for provider_id, label in known_providers()
+            ],
+            [],
+            load_prefs(),
+        )
+    prefs = load_prefs()
+    return {
+        "generatedAt": _iso_now(),
+        "providers": rows,
+        "hidden": prefs["hidden"],
+        "shown": prefs["shown"],
+    }
+
+
+@router.get("/providers")
+async def providers() -> Dict[str, Any]:
+    return providers_payload()
+
+
+@router.post("/prefs")
+async def update_prefs(payload: Optional[Dict[str, Any]] = Body(None)) -> Dict[str, Any]:
+    """Keep only the services the user actually has.
+
+    Body: ``{"hidden": ["zai"], "shown": ["copilot"]}``. Unknown ids are dropped,
+    ``hidden`` always wins over ``shown``, and the snapshot cache is invalidated
+    so the next read reflects the new selection.
+    """
+    if isinstance(payload, dict):
+        save_prefs(payload)
+    invalidate_cache()
+    return providers_payload()
