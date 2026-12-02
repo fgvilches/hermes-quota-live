@@ -1,7 +1,7 @@
 {
   "name": "hermes-quota-live",
   "label": "Hermes Quota Live",
-  "description": "Real provider quota (DeepSeek, OpenCode Go, OpenRouter, GitHub Copilot, Z.ai) inside Hermes Desktop, showing only the services you have.",
+  "description": "Real provider quota (DeepSeek, OpenCode Go, OpenRouter, GitHub Copilot, Z.ai, Claude Subscription) inside Hermes Desktop, showing only the services you have.",
   "version": "0.2.0",
   "tab": { "path": "/hermes-quota-live", "position": "end", "hidden": true },
   "slots": [],

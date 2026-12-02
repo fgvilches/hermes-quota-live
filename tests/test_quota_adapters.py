@@ -258,6 +258,9 @@ class DirectAdapterTests(unittest.TestCase):
                 }
             },
             "quota/limit": {"success": False, "code": 500},
+            "oauth/usage": {
+                "five_hour": {"utilization": 10, "resets_at": "2026-12-02T12:00:00+00:00"},
+            },
         }
         opener = opener_for(responses)
         with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
@@ -266,12 +269,61 @@ class DirectAdapterTests(unittest.TestCase):
             cards, notes = qa.collect_direct_cards(opener=opener)
         self.assertEqual(
             [card["provider"] for card in cards],
-            ["deepseek", "opencode-go", "openrouter", "copilot", "zai"],
+            ["deepseek", "opencode-go", "openrouter", "copilot", "zai", "claude"],
         )
         self.assertFalse(next(card for card in cards if card["provider"] == "zai")["active"])
         rendered = json.dumps({"cards": cards, "notes": notes})
         self.assertNotIn(SECRET, rendered)
         self.assertTrue(any("Direct provider quota" in note for note in notes))
+
+
+    # --- Claude Subscription (OAuth usage) --------------------------------
+
+    CLAUDE_PAYLOAD = {
+        "five_hour": {
+            "utilization": 44.0,
+            "utilization_precise": 43.4,
+            "resets_at": "2026-12-02T12:39:59.748528+00:00",
+        },
+        "seven_day": {
+            "utilization": 79.0,
+            "utilization_precise": 78.2,
+            "resets_at": "2026-12-03T11:59:59.748550+00:00",
+        },
+        "limits": [
+            {"kind": "session", "group": "session", "percent": 44, "severity": "normal", "is_active": False},
+            {"kind": "weekly_all", "group": "weekly", "percent": 79, "severity": "warning", "is_active": True},
+        ],
+    }
+
+    def test_claude_maps_session_and_week_windows(self):
+        card = qa.fetch_claude(SECRET, opener=opener_for({"oauth/usage": self.CLAUDE_PAYLOAD}))
+        self.assertEqual(card["provider"], "claude")
+        self.assertEqual([w["id"] for w in card["windows"]], ["session", "week"])
+        session, week = card["windows"]
+        self.assertEqual(session["used"], 44)
+        self.assertEqual(session["limit"], 100)
+        self.assertEqual(session["remainingPct"], 56)
+        self.assertEqual(session["resetAt"], "2026-12-02T12:39:59Z")
+        self.assertEqual(session["status"], "normal")
+        self.assertEqual(week["used"], 79)
+        self.assertEqual(week["status"], "warning")
+        self.assertEqual(week["resetAt"], "2026-12-03T11:59:59Z")
+
+    def test_claude_keeps_only_the_windows_the_api_returned(self):
+        payload = {"five_hour": {"utilization": 10, "resets_at": "2026-12-02T12:00:00+00:00"}}
+        card = qa.fetch_claude(SECRET, opener=opener_for({"oauth/usage": payload}))
+        self.assertEqual([w["id"] for w in card["windows"]], ["session"])
+
+    def test_claude_without_windows_is_inactive(self):
+        card = qa.fetch_claude(SECRET, opener=opener_for({"oauth/usage": {"limits": []}}))
+        self.assertEqual(card["windows"], [])
+        self.assertFalse(card["active"])
+        self.assertIn("no subscription windows", card["error"])
+
+    def test_claude_token_prefers_the_declared_secret(self):
+        with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "ANTHROPIC_OAUTH_TOKEN" else None):
+            self.assertEqual(qa.credential("claude"), SECRET)
 
 
 class CredentialSourceTests(unittest.TestCase):

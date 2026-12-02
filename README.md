@@ -14,6 +14,7 @@ providers Hermes already uses.
 | OpenRouter | `/api/v1/key` → budgets and daily requests for free models | USD / requests |
 | GitHub Copilot | `/copilot_internal/user` → chat and completions credits | credits |
 | Z.ai GLM | `/api/monitor/usage/quota/limit` → only with a Coding Plan | percentages |
+| Claude Subscription | `/api/oauth/usage` (OAuth login) → 5 h session + weekly windows | percentages |
 | Local usage | `~/.hermes/state.db`, read-only → analytics and models | no card |
 
 Only the services you have are shown: a provider is queried while it has a credential

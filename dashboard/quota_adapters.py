@@ -31,6 +31,7 @@ ALLOWED_HOSTS = {
     "api.github.com",
     "api.z.ai",
     "open.bigmodel.cn",
+    "api.anthropic.com",
 }
 HTTP_TIMEOUT = 6.0
 USER_AGENT = "hermes-quota/1.0"
@@ -47,6 +48,7 @@ PROVIDERS: Tuple[Dict[str, Any], ...] = (
     {"id": "openrouter", "label": "OpenRouter", "env": ("OPENROUTER_API_KEY",)},
     {"id": "copilot", "label": "GitHub Copilot", "env": ("GH_TOKEN", "GITHUB_TOKEN")},
     {"id": "zai", "label": "Z.ai GLM", "env": ("GLM_API_KEY",)},
+    {"id": "claude", "label": "Claude Subscription", "env": ("ANTHROPIC_OAUTH_TOKEN",)},
 )
 PROVIDER_IDS: Tuple[str, ...] = tuple(entry["id"] for entry in PROVIDERS)
 PROVIDER_LABELS: Dict[str, str] = {entry["id"]: entry["label"] for entry in PROVIDERS}
@@ -85,7 +87,13 @@ def _secret(name: str) -> Optional[str]:
 
 
 def credential(provider: str) -> Optional[str]:
-    """First configured credential for *provider*, or None."""
+    """First configured credential for *provider*, or None.
+
+    ``claude`` resolves through its own resolver: the OAuth token of a Claude Code
+    login is not a Hermes .env value.
+    """
+    if provider == "claude":
+        return claude_oauth_token()
     for name in CREDENTIAL_ENV.get(provider, ()):
         value = _secret(name)
         if value:
@@ -460,12 +468,122 @@ def fetch_zai(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
     return _card("zai", "Z.ai GLM", windows, error=error, active=not error)
 
 
+#: Claude's OAuth usage endpoint is the one Hermes' own ``hermes usage`` block
+#: reads. The token is a Claude Code login rather than a Hermes .env value, so it
+#: is resolved through Hermes' own credential API — this adapter never opens a
+#: credential file.
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_USAGE_HEADERS = {
+    "anthropic-beta": "oauth-2025-04-20",
+    "User-Agent": "claude-code/2.1.0",
+}
+#: payload key -> (window id, label)
+CLAUDE_WINDOWS: Tuple[Tuple[str, str, str], ...] = (
+    ("five_hour", "session", "Session · 5 h"),
+    ("seven_day", "week", "Week · 7 d"),
+    ("seven_day_opus", "week_opus", "Opus week"),
+    ("seven_day_sonnet", "week_sonnet", "Sonnet week"),
+)
+#: payload key -> the ``group`` its severity is reported under in ``limits``.
+CLAUDE_LIMIT_GROUPS: Dict[str, str] = {"five_hour": "session", "seven_day": "weekly"}
+
+
+def claude_oauth_token() -> Optional[str]:
+    """OAuth token of a Claude Code login, through Hermes' own resolver, or None."""
+    value = _secret("ANTHROPIC_OAUTH_TOKEN")
+    if value:
+        return value
+    try:
+        from agent.anthropic_credentials import resolve_anthropic_token
+    except Exception:  # isolated tests outside the Hermes runtime
+        return None
+    try:
+        token = (resolve_anthropic_token() or "").strip()
+    except Exception:
+        return None
+    return token or None
+
+
+def _iso_utc(value: Any) -> Optional[str]:
+    """Anthropic reports RFC3339 with microseconds; the panel wants ISO seconds."""
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _claude_severity(payload: Dict[str, Any], kind: str) -> Optional[str]:
+    """Severity the API attached to this window (``normal`` / ``warning`` / ...)."""
+    limits = payload.get("limits")
+    if not isinstance(limits, list):
+        return None
+    group = CLAUDE_LIMIT_GROUPS.get(kind)
+    for entry in limits:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("kind") == kind or (group and entry.get("group") == group):
+            return _text(entry.get("severity"))
+    return None
+
+
+def fetch_claude(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
+    """Claude subscription windows (5-hour session and weekly) of an OAuth login.
+
+    ``GET /api/oauth/usage`` answers an OAuth token with the subscription's real
+    utilization, so the panel shows what the account has left instead of guessing.
+    A window is only added when the API returned it: no plan, no card.
+    """
+    payload = _get_json(
+        CLAUDE_USAGE_URL,
+        token,
+        opener=opener,
+        extra_headers=CLAUDE_USAGE_HEADERS,
+    )
+    windows: List[Dict[str, Any]] = []
+    for kind, window_id, label in CLAUDE_WINDOWS:
+        entry = payload.get(kind)
+        if not isinstance(entry, Mapping):
+            continue
+        used = _num(entry.get("utilization"))
+        if used is None:
+            continue
+        used = max(0.0, min(100.0, float(used)))
+        windows.append(
+            _window(
+                window_id,
+                label,
+                used=used,
+                limit=100,
+                remaining_pct=100.0 - used,
+                unit="%",
+                reset_at=_iso_utc(entry.get("resets_at")),
+                status=_claude_severity(payload, kind),
+            )
+        )
+    if not windows:
+        return _card(
+            "claude",
+            "Claude Subscription",
+            [],
+            active=False,
+            error="no subscription windows on the saved login",
+        )
+    return _card("claude", "Claude Subscription", windows)
+
+
 ADAPTERS: Tuple[Tuple[str, str, Callable[..., Dict[str, Any]]], ...] = (
     ("deepseek", "DeepSeek", fetch_deepseek),
     ("opencode-go", "OpenCode Go", fetch_opencode_go),
     ("openrouter", "OpenRouter", fetch_openrouter),
     ("copilot", "GitHub Copilot", fetch_copilot),
     ("zai", "Z.ai GLM", fetch_zai),
+    ("claude", "Claude Subscription", fetch_claude),
 )
 
 
