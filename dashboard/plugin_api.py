@@ -59,6 +59,7 @@ NO_API_EQUIV_NOTE = "apiEquivalent unavailable without the opencode-quota-gui pr
 #: Fallback when the sibling adapters module cannot be imported (isolated tests).
 FALLBACK_PROVIDERS = (
     ("deepseek", "DeepSeek"),
+    ("xiaomi", "Xiaomi MiMo"),
     ("opencode-go", "OpenCode Go"),
     ("openrouter", "OpenRouter"),
     ("copilot", "GitHub Copilot"),

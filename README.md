@@ -10,6 +10,7 @@ providers Hermes already uses.
 | Provider | Source | Card |
 |---|---|---|
 | DeepSeek | `/user/balance` → account balance in USD/CNY | balance, no fake percentage |
+| Xiaomi MiMo | `/v1/platform/token_plan` (`token-plan-cn` / `token-plan-sgp`) → Token Plan credits | credits + period end |
 | OpenCode Go | `/zen/go/v1/usage` + `/console/api/go/status` → 5 h / 7 d / 30 d windows in USD | percentages or USD |
 | OpenRouter | `/api/v1/key` → budgets and daily requests for free models | USD / requests |
 | GitHub Copilot | `/copilot_internal/user` → chat and completions credits | credits |

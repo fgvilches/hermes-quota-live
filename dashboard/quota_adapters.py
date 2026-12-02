@@ -31,6 +31,8 @@ ALLOWED_HOSTS = {
     "api.github.com",
     "api.z.ai",
     "open.bigmodel.cn",
+    "token-plan-cn.xiaomimimo.com",
+    "token-plan-sgp.xiaomimimo.com",
 }
 HTTP_TIMEOUT = 6.0
 USER_AGENT = "hermes-quota/1.0"
@@ -43,6 +45,7 @@ Opener = Callable[..., Any]
 #: tell the user which variable to set.
 PROVIDERS: Tuple[Dict[str, Any], ...] = (
     {"id": "deepseek", "label": "DeepSeek", "env": ("DEEPSEEK_API_KEY",)},
+    {"id": "xiaomi", "label": "Xiaomi MiMo", "env": ("XIAOMI_API_KEY",)},
     {"id": "opencode-go", "label": "OpenCode Go", "env": ("OPENCODE_GO_API_KEY",)},
     {"id": "openrouter", "label": "OpenRouter", "env": ("OPENROUTER_API_KEY",)},
     {"id": "copilot", "label": "GitHub Copilot", "env": ("GH_TOKEN", "GITHUB_TOKEN")},
@@ -460,8 +463,121 @@ def fetch_zai(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
     return _card("zai", "Z.ai GLM", windows, error=error, active=not error)
 
 
+#: Xiaomi MiMo Token Plan lives on two regional hosts. The credential is the
+#: ``tp-`` Token Plan key, not the ordinary inference key of the console API.
+XIAOMI_TOKEN_PLAN_HOSTS: Tuple[Tuple[str, str], ...] = (
+    ("cn", "token-plan-cn.xiaomimimo.com"),
+    ("sgp", "token-plan-sgp.xiaomimimo.com"),
+)
+
+
+def _xiaomi_region() -> Optional[str]:
+    """Explicit Token Plan region, else inferred from ``XIAOMI_BASE_URL``.
+
+    Resolved in the caller's context: Hermes secret scopes are context-local and
+    do not reach the adapter worker threads.
+    """
+    known = tuple(region for region, _ in XIAOMI_TOKEN_PLAN_HOSTS)
+    explicit = (_text(_secret("MIMO_TOKEN_PLAN_REGION")) or "").lower()
+    if explicit in known:
+        return explicit
+    base = _text(_secret("XIAOMI_BASE_URL")) or ""
+    for region, host in XIAOMI_TOKEN_PLAN_HOSTS:
+        if host in base:
+            return region
+    return None
+
+
+def _xiaomi_period_end(value: Any) -> Optional[str]:
+    """Token Plan reports ``YYYY-MM-DD HH:MM:SS`` in UTC; the panel wants ISO."""
+    text = _text(value)
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            parsed = datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        return parsed.isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def fetch_xiaomi(
+    token: str, opener: Optional[Opener] = None, region: Optional[str] = None
+) -> Dict[str, Any]:
+    """Token Plan credits of a Xiaomi MiMo subscription.
+
+    ``GET https://token-plan-{cn|sgp}.xiaomimimo.com/v1/platform/token_plan`` is
+    the documented quota endpoint. It only answers a ``tp-`` Token Plan key: an
+    ordinary inference key carries no plan credits and becomes an inactive card
+    instead of an invented window. The endpoint exposes credits, not a cash
+    wallet, so the window is never rendered as money.
+    """
+    order: List[str] = [region] if region else []
+    order.extend(item for item, _ in XIAOMI_TOKEN_PLAN_HOSTS if item not in order)
+    hosts = dict(XIAOMI_TOKEN_PLAN_HOSTS)
+    payload: Optional[Dict[str, Any]] = None
+    failure: Optional[str] = None
+    for candidate in order:
+        host = hosts.get(candidate)
+        if not host:
+            continue
+        try:
+            payload = _get_json(
+                "https://%s/v1/platform/token_plan" % host, token, opener=opener
+            )
+            break
+        except Exception as exc:  # try the other region before giving up
+            failure = "%s: %s" % (candidate, type(exc).__name__)
+    if payload is None:
+        return _card(
+            "xiaomi",
+            "Xiaomi MiMo",
+            [],
+            active=False,
+            error="token plan endpoint failed (%s)" % (failure or "no region"),
+        )
+    data: Dict[str, Any] = payload
+    quota_raw = data.get("quota")
+    quota: Mapping[str, Any] = quota_raw if isinstance(quota_raw, Mapping) else {}
+    total = _num(quota.get("total_credits"))
+    used = _num(quota.get("used_credits"))
+    remaining = _num(quota.get("remaining_credits"))
+    if remaining is None and total is not None and used is not None:
+        remaining = total - used
+    if not total or total <= 0 or remaining is None:
+        return _card(
+            "xiaomi",
+            "Xiaomi MiMo",
+            [],
+            active=False,
+            error="no Token Plan credits on the saved key",
+        )
+    period_raw = data.get("period")
+    period: Mapping[str, Any] = period_raw if isinstance(period_raw, Mapping) else {}
+    window = _window(
+        "token_plan",
+        "Token Plan · credits",
+        used=used if used is not None else total - remaining,
+        limit=total,
+        remaining_pct=100.0 * remaining / total,
+        unit="credits",
+        reset_at=_xiaomi_period_end(period.get("end_at")),
+        status=_text(data.get("plan_code")),
+        note="auto-renew on" if data.get("auto_renew") is True else None,
+    )
+    return _card("xiaomi", "Xiaomi MiMo", [window], plan=_text(data.get("plan_code")))
+
+
 ADAPTERS: Tuple[Tuple[str, str, Callable[..., Dict[str, Any]]], ...] = (
     ("deepseek", "DeepSeek", fetch_deepseek),
+    ("xiaomi", "Xiaomi MiMo", fetch_xiaomi),
     ("opencode-go", "OpenCode Go", fetch_opencode_go),
     ("openrouter", "OpenRouter", fetch_openrouter),
     ("copilot", "GitHub Copilot", fetch_copilot),
@@ -475,12 +591,15 @@ def _run_adapter(
     fetcher: Callable[..., Dict[str, Any]],
     token: str,
     workspace: Optional[str],
+    region: Optional[str],
     opener: Optional[Opener],
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     try:
         kwargs: Dict[str, Any] = {"opener": opener}
         if name == "opencode-go":
             kwargs["workspace"] = workspace
+        if name == "xiaomi":
+            kwargs["region"] = region
         card = fetcher(token, **kwargs)
         if not card.get("windows") and not card.get("error"):
             return None, None
@@ -508,7 +627,8 @@ def collect_direct_cards(
             if not token:
                 continue
             workspace = _workspace_id() if name == "opencode-go" else None
-            prepared.append((name, label, fetcher, token, workspace))
+            region = _xiaomi_region() if name == "xiaomi" else None
+            prepared.append((name, label, fetcher, token, workspace, region))
     except Exception as exc:  # pragma: no cover - resolution is best effort
         return [], ["credential resolution: %s" % type(exc).__name__]
 

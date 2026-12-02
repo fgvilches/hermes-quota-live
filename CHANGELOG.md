@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Xiaomi MiMo**: tarjeta del Token Plan (`GET /v1/platform/token_plan` en
+  `token-plan-cn` / `token-plan-sgp`) a partir de la clave `tp-` de `XIAOMI_API_KEY`.
+  Muestra créditos usados/total y el fin del período; sin plan la tarjeta se oculta
+  en vez de inventar una ventana. La región sale de `MIMO_TOKEN_PLAN_REGION` o del
+  host de `XIAOMI_BASE_URL`, y si no se puede deducir se prueban las dos.
+- Tests: 6 unitarios nuevos del adapter de Xiaomi (HTTP simulado, sin secretos).
+
 ## 0.2.0 — 2026-11-30
 
 - **DeepSeek**: nueva tarjeta con el saldo real de la cuenta directa
