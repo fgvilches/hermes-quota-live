@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Claude Subscription**: tarjeta con las ventanas reales de la abonación
+  (`GET https://api.anthropic.com/api/oauth/usage`): sesión de 5 h y semana, con
+  `utilization` como porcentaje usado, `resets_at` como `resetAt` y la `severity`
+  de `limits` como `status`. El token no es una variable `.env`: se resuelve con el
+  API propio de Hermes (`agent.anthropic_credentials.resolve_anthropic_token`, el
+  mismo que usa `hermes usage`), de modo que el plugin nunca abre un archivo de
+  credenciales. Sin ventanas la tarjeta se oculta en vez de inventar un porcentaje.
+- Tests: 4 unitarios nuevos del adapter de Claude (HTTP simulado, sin secretos).
+
 ## 0.2.0 — 2026-11-30
 
 - **DeepSeek**: nueva tarjeta con el saldo real de la cuenta directa

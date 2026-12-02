@@ -63,6 +63,7 @@ FALLBACK_PROVIDERS = (
     ("openrouter", "OpenRouter"),
     ("copilot", "GitHub Copilot"),
     ("zai", "Z.ai GLM"),
+    ("claude", "Claude Subscription"),
 )
 #: Panel settings: which providers the user keeps. ``hidden`` is never probed;
 #: ``shown`` keeps a provider whose API answered "no plan/no subscription".
