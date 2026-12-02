@@ -13,6 +13,7 @@ disabled it in the panel's settings (see ``enabled`` in ``collect_direct_cards``
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +48,7 @@ PROVIDERS: Tuple[Dict[str, Any], ...] = (
     {"id": "openrouter", "label": "OpenRouter", "env": ("OPENROUTER_API_KEY",)},
     {"id": "copilot", "label": "GitHub Copilot", "env": ("GH_TOKEN", "GITHUB_TOKEN")},
     {"id": "zai", "label": "Z.ai GLM", "env": ("GLM_API_KEY",)},
+    {"id": "codex", "label": "Codex (ChatGPT)", "env": ()},
 )
 PROVIDER_IDS: Tuple[str, ...] = tuple(entry["id"] for entry in PROVIDERS)
 PROVIDER_LABELS: Dict[str, str] = {entry["id"]: entry["label"] for entry in PROVIDERS}
@@ -85,7 +87,13 @@ def _secret(name: str) -> Optional[str]:
 
 
 def credential(provider: str) -> Optional[str]:
-    """First configured credential for *provider*, or None."""
+    """First configured credential for *provider*, or None.
+
+    ``codex`` has no .env name: its login is the ChatGPT account Hermes already
+    owns, resolved read-only through Hermes' own auth store.
+    """
+    if provider == "codex":
+        return codex_login()
     for name in CREDENTIAL_ENV.get(provider, ()):
         value = _secret(name)
         if value:
@@ -460,12 +468,112 @@ def fetch_zai(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
     return _card("zai", "Z.ai GLM", windows, error=error, active=not error)
 
 
+def codex_login() -> Optional[str]:
+    """Access token of the ChatGPT/Codex login Hermes owns, or None.
+
+    Read-only on purpose: ``read_only=True`` reports the stored state as it is —
+    no Codex CLI adoption, no token refresh, no auth-store write. This adapter
+    never opens an auth file itself.
+    """
+    try:
+        from hermes_cli.auth_codex import resolve_codex_runtime_credentials
+    except Exception:  # isolated tests outside the Hermes runtime
+        return None
+    try:
+        state = resolve_codex_runtime_credentials(read_only=True) or {}
+    except Exception:
+        return None
+    token = str(state.get("api_key") or "").strip() if isinstance(state, Mapping) else ""
+    return token or None
+
+
+def _codex_reset(value: Any) -> Optional[str]:
+    """The snapshot's ``reset_at`` is a datetime; the panel wants an ISO string."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return _text(value)
+
+
+def _codex_snapshot() -> Any:
+    """Hermes' own normalized Codex usage snapshot — the ``hermes usage`` block."""
+    from agent.account_usage import fetch_account_usage
+
+    return fetch_account_usage("openai-codex")
+
+
+def fetch_codex(token: str, opener: Optional[Opener] = None) -> Dict[str, Any]:
+    """Codex (ChatGPT plan) windows: the 5-hour and weekly allowance.
+
+    The quota lives on ChatGPT's backend behind account-specific headers, so this
+    reuses Hermes' own fetcher instead of speaking that protocol a second time;
+    ``opener`` is part of the adapter contract and is not used here. A window the
+    API did not report is not rendered, and no login means no card.
+    """
+    try:
+        snapshot = _codex_snapshot()
+    except Exception as exc:
+        return _card(
+            "codex",
+            "Codex (ChatGPT)",
+            [],
+            active=False,
+            error="codex usage: %s" % type(exc).__name__,
+        )
+    if snapshot is None:
+        return _card(
+            "codex",
+            "Codex (ChatGPT)",
+            [],
+            active=False,
+            error="no Codex credentials available",
+        )
+    unavailable = _text(getattr(snapshot, "unavailable_reason", None))
+    if unavailable:
+        return _card("codex", "Codex (ChatGPT)", [], active=False, error=unavailable[:160])
+    windows: List[Dict[str, Any]] = []
+    for index, item in enumerate(getattr(snapshot, "windows", ()) or ()):
+        used = _num(getattr(item, "used_percent", None))
+        if used is None:
+            continue
+        used = max(0.0, min(100.0, float(used)))
+        label = _text(getattr(item, "label", None)) or "Window %d" % (index + 1)
+        wid = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "window%d" % (index + 1)
+        windows.append(
+            _window(
+                wid,
+                label,
+                used=used,
+                limit=100,
+                remaining_pct=100.0 - used,
+                unit="%",
+                reset_at=_codex_reset(getattr(item, "reset_at", None)),
+                note=_text(getattr(item, "detail", None)),
+            )
+        )
+    if not windows:
+        return _card(
+            "codex",
+            "Codex (ChatGPT)",
+            [],
+            active=False,
+            error="no Codex windows on the saved login",
+        )
+    plan = _text(getattr(snapshot, "plan", None))
+    details = tuple(getattr(snapshot, "details", ()) or ())
+    if details and windows:
+        note = _text(details[0])
+        if note:
+            windows[0]["note"] = "%s · %s" % (windows[0]["note"], note) if windows[0].get("note") else note
+    return _card("codex", "Codex (ChatGPT)", windows, plan=plan)
+
+
 ADAPTERS: Tuple[Tuple[str, str, Callable[..., Dict[str, Any]]], ...] = (
     ("deepseek", "DeepSeek", fetch_deepseek),
     ("opencode-go", "OpenCode Go", fetch_opencode_go),
     ("openrouter", "OpenRouter", fetch_openrouter),
     ("copilot", "GitHub Copilot", fetch_copilot),
     ("zai", "Z.ai GLM", fetch_zai),
+    ("codex", "Codex (ChatGPT)", fetch_codex),
 )
 
 

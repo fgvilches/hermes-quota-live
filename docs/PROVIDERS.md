@@ -9,6 +9,7 @@
 | OpenRouter | `GET https://openrouter.ai/api/v1/key` | `Bearer <OPENROUTER_API_KEY>` | budgets USD y requests diarios free |
 | GitHub Copilot | `GET https://api.github.com/copilot_internal/user` | `token <GH_TOKEN>` (o `GITHUB_TOKEN`) | chat / completions en créditos |
 | Z.ai GLM | `GET https://open.bigmodel.cn/api/monitor/usage/quota/limit` | clave raw | `limits[]` del Coding Plan |
+| Codex (ChatGPT) | fetcher propio de Hermes (backend de ChatGPT) | login de ChatGPT de Hermes, solo lectura | 5 h / semana (%) |
 
 Notas:
 
@@ -18,6 +19,11 @@ Notas:
   Nunca se suman monedas distintas. Si `is_available` es `false`, la tarjeta queda
   inactiva.
 - El workspace id de OpenCode Go se toma de la variable opcional `OPENCODE_WORKSPACE_ID`; si falta, se usan los porcentajes de `/zen/go/v1/usage` y no los montos USD del endpoint de console.
+- **Codex (ChatGPT)**: no hay endpoint público estable, así que el adapter delega en el fetcher propio de
+  Hermes (`agent.account_usage.fetch_account_usage("openai-codex")`), el mismo que imprime `hermes usage`.
+  El login se resuelve con `resolve_codex_runtime_credentials(read_only=True)` — sin refresh ni escritura,
+  y el plugin nunca abre un archivo de auth. Una ventana sin `used_percent` no se pinta; sin login la
+  tarjeta queda inactiva.
 - Si la clave de Z.ai es PAYG, el adapter devuelve `error: no coding plan on the saved key` y **ninguna ventana**; el panel oculta esa tarjeta.
 - Un token de GitHub sin Copilot devuelve `error: no Copilot quota on the token's account (...)`; también se oculta.
 - OpenRouter con clave sin presupuesto y sin free tier no tiene cuota que mostrar: tarjeta inactiva, oculta.

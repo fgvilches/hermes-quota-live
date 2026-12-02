@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Codex (ChatGPT)**: tarjeta con las ventanas reales del plan (5 h y semana) y el
+  nombre del plan. No usa una URL propia: delega en el fetcher de Hermes
+  (`agent.account_usage.fetch_account_usage("openai-codex")`), el mismo que imprime
+  `hermes usage`, y resuelve el login con
+  `resolve_codex_runtime_credentials(read_only=True)` — sin refresh, sin escritura y
+  sin abrir el archivo de auth. Sin login la tarjeta se oculta; una ventana sin
+  porcentaje no se pinta.
+- Tests: 4 unitarios nuevos del adapter de Codex (snapshot simulado, sin secretos).
+
 ## 0.2.0 — 2026-11-30
 
 - **DeepSeek**: nueva tarjeta con el saldo real de la cuenta directa
