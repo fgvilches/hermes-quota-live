@@ -247,6 +247,12 @@ class DirectAdapterTests(unittest.TestCase):
             },
             "zen/go/v1/usage": {"usage": {"rolling": {"percent": 5}}},
             "api/v1/key": {"data": {"free_model_daily_requests": {"used": 1, "limit": 50}}},
+            "platform/token_plan": {
+                "plan_code": "standard",
+                "period": {"start_at": "2026-11-30 19:20:19", "end_at": "2026-12-30 23:59:59"},
+                "quota": {"total_credits": 1000, "used_credits": 250, "remaining_credits": 750},
+                "auto_renew": True,
+            },
             "copilot_internal/user": {
                 "quota_snapshots": {
                     "chat": {
@@ -262,16 +268,95 @@ class DirectAdapterTests(unittest.TestCase):
         opener = opener_for(responses)
         with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
             qa, "_workspace_id", lambda: None
-        ):
+        ), patch.object(qa, "_xiaomi_region", lambda: None):
             cards, notes = qa.collect_direct_cards(opener=opener)
         self.assertEqual(
             [card["provider"] for card in cards],
-            ["deepseek", "opencode-go", "openrouter", "copilot", "zai"],
+            ["deepseek", "xiaomi", "opencode-go", "openrouter", "copilot", "zai"],
         )
         self.assertFalse(next(card for card in cards if card["provider"] == "zai")["active"])
         rendered = json.dumps({"cards": cards, "notes": notes})
         self.assertNotIn(SECRET, rendered)
         self.assertTrue(any("Direct provider quota" in note for note in notes))
+
+
+    # --- Xiaomi MiMo Token Plan -------------------------------------------
+
+    XIAOMI_PAYLOAD = {
+        "object": "token_plan",
+        "plan_code": "standard",
+        "period": {"start_at": "2026-11-30 19:20:19", "end_at": "2026-12-30 23:59:59"},
+        "quota": {
+            "total_credits": 11_000_000_000,
+            "used_credits": 158_809_836,
+            "remaining_credits": 10_841_190_164,
+        },
+        "auto_renew": True,
+    }
+
+    def test_xiaomi_maps_token_plan_credits(self):
+        card = qa.fetch_xiaomi(
+            SECRET,
+            opener=opener_for({"platform/token_plan": self.XIAOMI_PAYLOAD}),
+            region="sgp",
+        )
+        self.assertEqual(card["provider"], "xiaomi")
+        self.assertEqual(card["plan"], "standard")
+        window = card["windows"][0]
+        self.assertEqual(window["unit"], "credits")
+        self.assertEqual(window["used"], 158_809_836)
+        self.assertEqual(window["limit"], 11_000_000_000)
+        self.assertAlmostEqual(window["remainingPct"], 98.56, delta=0.01)
+        self.assertEqual(window["resetAt"], "2026-12-30T23:59:59Z")
+        self.assertEqual(window["note"], "auto-renew on")
+
+    def test_xiaomi_prefers_the_configured_region(self):
+        seen = []
+
+        def opener(request, timeout=None):
+            seen.append(request.full_url)
+            return FakeResponse(self.XIAOMI_PAYLOAD)
+
+        qa.fetch_xiaomi(SECRET, opener=opener, region="sgp")
+        self.assertEqual(seen, ["https://token-plan-sgp.xiaomimimo.com/v1/platform/token_plan"])
+
+    def test_xiaomi_falls_back_to_the_other_region(self):
+        seen = []
+
+        def opener(request, timeout=None):
+            seen.append(request.full_url)
+            if "token-plan-cn" in request.full_url:
+                raise OSError("unreachable")
+            return FakeResponse(self.XIAOMI_PAYLOAD)
+
+        card = qa.fetch_xiaomi(SECRET, opener=opener, region="cn")
+        self.assertTrue(card["active"])
+        self.assertEqual(
+            [url.split("/")[2] for url in seen],
+            ["token-plan-cn.xiaomimimo.com", "token-plan-sgp.xiaomimimo.com"],
+        )
+
+    def test_xiaomi_region_is_inferred_from_the_base_url(self):
+        with patch.object(
+            qa,
+            "_secret",
+            side_effect=lambda n: "https://token-plan-sgp.xiaomimimo.com/v1"
+            if n == "XIAOMI_BASE_URL"
+            else None,
+        ):
+            self.assertEqual(qa._xiaomi_region(), "sgp")
+
+    def test_xiaomi_without_plan_is_inactive(self):
+        card = qa.fetch_xiaomi(
+            SECRET, opener=opener_for({"platform/token_plan": {"quota": {}}}), region="cn"
+        )
+        self.assertEqual(card["windows"], [])
+        self.assertFalse(card["active"])
+        self.assertIn("no Token Plan credits", card["error"])
+
+    def test_xiaomi_credential_is_declared(self):
+        with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "XIAOMI_API_KEY" else None):
+            self.assertEqual(qa.credential("xiaomi"), SECRET)
 
 
 class CredentialSourceTests(unittest.TestCase):
