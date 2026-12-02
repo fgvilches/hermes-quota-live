@@ -6,7 +6,9 @@ import importlib.util
 import json
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -262,16 +264,74 @@ class DirectAdapterTests(unittest.TestCase):
         opener = opener_for(responses)
         with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
             qa, "_workspace_id", lambda: None
-        ):
+        ), patch.object(qa, "_codex_snapshot", lambda: None):
             cards, notes = qa.collect_direct_cards(opener=opener)
         self.assertEqual(
             [card["provider"] for card in cards],
-            ["deepseek", "opencode-go", "openrouter", "copilot", "zai"],
+            ["deepseek", "opencode-go", "openrouter", "copilot", "zai", "codex"],
         )
         self.assertFalse(next(card for card in cards if card["provider"] == "zai")["active"])
         rendered = json.dumps({"cards": cards, "notes": notes})
         self.assertNotIn(SECRET, rendered)
         self.assertTrue(any("Direct provider quota" in note for note in notes))
+
+
+    # --- Codex (ChatGPT plan) ----------------------------------------------
+
+    CODEX_SNAPSHOT = SimpleNamespace(
+        provider="openai-codex",
+        source="usage_api",
+        title="Account limits",
+        plan="Prolite",
+        unavailable_reason=None,
+        windows=(
+            SimpleNamespace(
+                label="Weekly",
+                used_percent=0.0,
+                reset_at=datetime(2026, 12, 9, 13, 11, 55, tzinfo=timezone.utc),
+                detail=None,
+            ),
+        ),
+        details=("You have 2 resets banked - use /usage reset to activate",),
+    )
+
+    def test_codex_maps_plan_windows(self):
+        with patch.object(qa, "_codex_snapshot", lambda: self.CODEX_SNAPSHOT):
+            card = qa.fetch_codex(SECRET)
+        self.assertEqual(card["provider"], "codex")
+        self.assertEqual(card["plan"], "Prolite")
+        self.assertEqual([w["id"] for w in card["windows"]], ["weekly"])
+        window = card["windows"][0]
+        self.assertEqual(window["used"], 0)
+        self.assertEqual(window["limit"], 100)
+        self.assertEqual(window["remainingPct"], 100)
+        self.assertEqual(window["resetAt"], "2026-12-09T13:11:55Z")
+        self.assertIn("2 resets banked", window["note"])
+
+    def test_codex_skips_windows_the_api_did_not_measure(self):
+        snapshot = SimpleNamespace(
+            plan=None,
+            unavailable_reason=None,
+            details=(),
+            windows=(
+                SimpleNamespace(label="5 h", used_percent=None, reset_at=None, detail=None),
+            ),
+        )
+        with patch.object(qa, "_codex_snapshot", lambda: snapshot):
+            card = qa.fetch_codex(SECRET)
+        self.assertEqual(card["windows"], [])
+        self.assertFalse(card["active"])
+        self.assertIn("no Codex windows", card["error"])
+
+    def test_codex_without_a_login_is_inactive(self):
+        with patch.object(qa, "_codex_snapshot", lambda: None):
+            card = qa.fetch_codex(SECRET)
+        self.assertFalse(card["active"])
+        self.assertIn("no Codex credentials", card["error"])
+
+    def test_codex_credential_is_the_stored_login(self):
+        with patch.object(qa, "codex_login", lambda: SECRET):
+            self.assertEqual(qa.credential("codex"), SECRET)
 
 
 class CredentialSourceTests(unittest.TestCase):
