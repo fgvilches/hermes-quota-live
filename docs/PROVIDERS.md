@@ -5,6 +5,7 @@
 | Provider | Endpoint | Auth | Windows |
 |---|---|---|---|
 | DeepSeek | `GET https://api.deepseek.com/user/balance` | `Bearer <DEEPSEEK_API_KEY>` | balance per currency (USD/CNY), no percentage |
+| Xiaomi MiMo | `GET https://token-plan-{cn\|sgp}.xiaomimimo.com/v1/platform/token_plan` | `Bearer <XIAOMI_API_KEY>` (`tp-` Token Plan key) | Token Plan credits + period end |
 | OpenCode Go | `GET https://opencode.ai/zen/go/v1/usage` and `GET https://opencode.ai/console/api/go/status` | `Bearer <OPENCODE_GO_API_KEY>` + `x-org-id` | 5 h / 7 d / 30 d in USD |
 | OpenRouter | `GET https://openrouter.ai/api/v1/key` | `Bearer <OPENROUTER_API_KEY>` | budgets in USD and free-model daily requests |
 | GitHub Copilot | `GET https://api.github.com/copilot_internal/user` | `token <GH_TOKEN>` (or `GITHUB_TOKEN`) | chat / completions in credits |
@@ -20,6 +21,13 @@ Notes:
 - The OpenCode Go workspace id comes from the optional `OPENCODE_WORKSPACE_ID`
   variable; without it the card uses the percentages of `/zen/go/v1/usage` instead
   of the USD amounts from the console endpoint.
+- **Xiaomi MiMo**: `/v1/platform/token_plan` requires the `tp-` Token Plan key,
+  not the inference key. The region comes from `MIMO_TOKEN_PLAN_REGION`
+  (`cn`/`sgp`) or, if unset, from the host present in `XIAOMI_BASE_URL`; if it
+  cannot be inferred, both regions are tried. The answer carries credits, not a
+  cash balance: the card shows `used`/`limit` in `credits` and the period end as
+  `resetAt`. Without a plan it returns `error: no Token Plan credits on the saved
+  key` and the panel hides that card.
 - A PAYG Z.ai key returns `error: no coding plan on the saved key` and **no
   windows**; the panel hides that card.
 - A GitHub token without Copilot returns `error: no Copilot quota on the token's
@@ -118,8 +126,8 @@ in `~/.hermes/quota-live-prefs.json` (per profile):
   provider's real error is shown.
 - No file or invalid JSON: automatic detection (credential + a usable answer).
 
-Valid ids are `deepseek`, `opencode-go`, `openrouter`, `copilot`, `zai`,
-`anthropic`, `claude-subscription-directsdk-experimental`, `gemini` and
+Valid ids are `deepseek`, `xiaomi`, `opencode-go`, `openrouter`, `copilot`,
+`zai`, `anthropic`, `claude-subscription-directsdk-experimental`, `gemini` and
 `antigravity`; anything else is dropped when saving. `GET /providers` lists every
 provider with `hasCredential`, `enabled`, `active`, `detail` and, for the hook
 providers, the stable `reason`; `POST /prefs` saves `hidden`/`shown`.

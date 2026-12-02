@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Xiaomi MiMo**: tarjeta del Token Plan (`GET /v1/platform/token_plan` en
+  `token-plan-cn` / `token-plan-sgp`) a partir de la clave `tp-` de `XIAOMI_API_KEY`;
+  muestra créditos usados/total y el fin del período, y sin plan la tarjeta se oculta
+  en vez de inventar una ventana. La región sale de `MIMO_TOKEN_PLAN_REGION` o del
+  host de `XIAOMI_BASE_URL`, y si no se puede deducir se prueban las dos. Con 6 tests
+  unitarios nuevos del adapter (HTTP simulado, sin secretos).
 - **Pick what the status chip shows**: a "Status bar" selector in the Quota tab and a `pin` toggle on
   every percentage window choose which window the `Usage N%` chip reports (e.g. Claude current
   session instead of the highest window). Default stays "Highest usage (auto)"; the choice is kept in
