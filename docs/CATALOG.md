@@ -28,8 +28,8 @@ UI en inglés, screenshots y description pinneados al SHA.)
 ## Estado actual
 
 El repo público es https://github.com/fgvilches/hermes-quota-live. Entry del catálogo en
-`docs/catalog-entry.yaml`, fijado al commit `e71ce9322c42c0c954cc86f69c19052aefd21de1`
-(versión 0.2.0, con DeepSeek y la selección de servicios).
+`docs/catalog-entry.yaml`, fijado al commit `e6783b4c8d1080809043c7f5802c6ab81767968c` (versión 0.3.0: Anthropic, Claude
+DirectSDK, Gemini y Antigravity sobre la base 0.2.0 con DeepSeek y la selección de servicios).
 
 - 0.1.0: PR https://github.com/NousResearch/hermes-agent/pull/159051 (mergeado).
 - 0.2.0: PR de bump de SHA en `NousResearch/hermes-agent` (`plugin-catalog/hermes-quota-live.yaml`).
