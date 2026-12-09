@@ -14,14 +14,27 @@ providers Hermes already uses.
 | OpenRouter | `/api/v1/key` → budgets and daily requests for free models | USD / requests |
 | GitHub Copilot | `/copilot_internal/user` → chat and completions credits | credits |
 | Z.ai GLM | `/api/monitor/usage/quota/limit` → only with a Coding Plan | percentages |
+| Claude (Anthropic) | Hermes' own account-usage fetcher (OAuth login), or `GET /api/oauth/usage` with the declared `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_TOKEN` | session/week/extra-usage percentages |
+| Claude DirectSDK | Claude Code's own `get_usage` control request through the registered provider hook | percentages |
+| Gemini | Code Assist `loadCodeAssist` + `retrieveUserQuota` with the declared `GEMINI_OAUTH_REFRESH_TOKEN` | per-model percentages |
+| Antigravity | the first registered Antigravity provider hook (`antigravity-subscription-directsdk`, `antigravity-oauth`, `antigravity`) | percentages |
 | Local usage | `~/.hermes/state.db`, read-only → analytics and models | no card |
 
 Only the services you have are shown: a provider is queried while it has a credential
 and is enabled, and a provider whose API answers "no plan / no subscription" is hidden
-instead of showing an empty card. The gear icon in the pane lists every provider, what
-was detected (`connected`, `no key (VAR)`, the provider's own error) and lets you
-uncheck the ones you do not own — unchecked providers are never queried. The selection
-is stored per profile in `~/.hermes/quota-live-prefs.json`.
+instead of showing an empty card. The four subscription providers (Claude, Claude
+DirectSDK, Gemini, Antigravity) do not carry a secret of their own: they run through
+Hermes' own account-usage hooks, and when they cannot produce numbers they answer with
+a **reason card** (`no-credentials`, `api-key-has-no-quota-endpoint`,
+`no-claude-binary`, `no-antigravity-provider`, `login-expired`, `timeout`, …) so the
+gear dialog can say exactly why a service is missing. An AI Studio API key
+(`GEMINI_API_KEY`/`GOOGLE_API_KEY`) has no quota endpoint at all; the panel says so
+instead of inventing a percentage.
+
+The gear icon in the pane lists every provider, what was detected (`connected`,
+`no key (VAR)`, the provider's own error, or the reason above) and lets you uncheck
+the ones you do not own — unchecked providers are never queried. The selection is
+stored per profile in `~/.hermes/quota-live-prefs.json`.
 
 NVIDIA does not expose a quota API; no provider gets invented windows.
 
@@ -37,7 +50,7 @@ dashboard/               # HTTP backend mounted at /api/plugins/hermes-quota-liv
 desktop/plugin.js        # desktop pane, tabs and status chip (plugin SDK)
 docs/                    # setup, providers and catalog notes
 scripts/                 # install.sh / verify.sh
-tests/                   # 32 tests, no secrets and no live HTTP
+tests/                   # 70 tests, no secrets and no live HTTP
 ```
 
 ## Quick start
@@ -55,10 +68,16 @@ view and can be switched to **Free** from the header.
 
 ## Privacy
 
-Credentials are resolved only through Hermes' secret resolver (`agent.secret_scope`) for
-the variables declared in `plugin.yaml` (`optional_env`) and sent solely to each provider's
-official host. No credential-store file, `.env` file, or other tool's login is read.
-Values are never printed or persisted, and the panel has no telemetry of its own.
+Credentials are resolved only through Hermes' secret resolver (`agent.secret_scope`)
+for the variables declared in `plugin.yaml` (`optional_env`) and are sent solely to
+each provider's official host. No credential-store file, `.env` file, or other tool's
+login is ever read; the Antigravity and Claude DirectSDK cards reuse Hermes' own
+account-usage hooks instead of touching another app's login, and Gemini is fed only
+by the refresh token you declare — never by another CLI's stored credentials. OAuth
+tokens are refreshed **in memory and never written back**; a slow hook is cut off
+after ~9 s; `provider_status` checks (credential present? CLI installed? provider
+registered?) are local and touch no network. Values are never printed or persisted,
+and the panel has no telemetry of its own.
 
 ## Tests
 

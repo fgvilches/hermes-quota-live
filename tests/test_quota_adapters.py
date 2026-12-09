@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import email.message
 import importlib.util
+import io
 import json
 import sys
+import threading
+import time
+import types
 import unittest
+import urllib.error
+import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
@@ -221,7 +230,10 @@ class DirectAdapterTests(unittest.TestCase):
         self.assertIn("no Copilot quota", card["error"])
 
     def test_provider_status_reports_names_never_values(self):
-        with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "DEEPSEEK_API_KEY" else None):
+        with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "DEEPSEEK_API_KEY" else None), \
+             patch.object(qa, "_anthropic_pool_has_credential", return_value=False), \
+             patch.object(qa, "_provider_registered", return_value=False), \
+             patch.object(qa, "_claude_cli_available", return_value=False):
             rows = qa.provider_status()
         self.assertEqual([row["id"] for row in rows], list(qa.PROVIDER_IDS))
         deepseek = next(row for row in rows if row["id"] == "deepseek")
@@ -240,6 +252,7 @@ class DirectAdapterTests(unittest.TestCase):
         self.assertTrue(any("Direct provider quota: DeepSeek" in note for note in notes))
 
     def test_collect_direct_cards_is_sanitized(self):
+        """Direct adapters plus hook providers, one pass, one order, no leaks."""
         responses = {
             "user/balance": {
                 "is_available": True,
@@ -258,17 +271,28 @@ class DirectAdapterTests(unittest.TestCase):
                 }
             },
             "quota/limit": {"success": False, "code": 500},
+            # anthropic fallback GET (the hook is stubbed to no snapshot)
+            "api/oauth/usage": {"limits": [{"kind": "weekly_all", "percent": 40, "severity": "normal"}]},
+            # gemini: refresh refused -> token-refresh-failed reason card
+            "googleapis.com/token": urllib.error.URLError("refused"),
         }
-        opener = opener_for(responses)
-        with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
-            qa, "_workspace_id", lambda: None
-        ):
+        opener = RecordingOpener(responses)
+        with patch.object(qa, "credential", lambda provider: SECRET), \
+             patch.object(qa, "_workspace_id", lambda: None), \
+             patch.object(qa, "_fetch_usage_snapshot", return_value=None), \
+             patch.object(qa, "_provider_registered", return_value=False):
             cards, notes = qa.collect_direct_cards(opener=opener)
-        self.assertEqual(
-            [card["provider"] for card in cards],
-            ["deepseek", "opencode-go", "openrouter", "copilot", "zai"],
+        self.assertEqual([card["provider"] for card in cards], list(qa.PROVIDER_IDS))
+        by_id = {card["provider"]: card for card in cards}
+        self.assertFalse(by_id["zai"]["active"])
+        self.assertEqual(by_id["anthropic"]["windows"][0]["used"], 40)
+        self.assertEqual(by_id["claude-subscription-directsdk-experimental"]["error"], "no-quota-source")
+        self.assertEqual(by_id["gemini"]["error"], "token-refresh-failed")
+        self.assertEqual(by_id["antigravity"]["error"], "no-antigravity-provider")
+        self.assertTrue(
+            all(card["active"] is False for provider, card in by_id.items()
+                if provider in ("zai", "claude-subscription-directsdk-experimental", "gemini", "antigravity"))
         )
-        self.assertFalse(next(card for card in cards if card["provider"] == "zai")["active"])
         rendered = json.dumps({"cards": cards, "notes": notes})
         self.assertNotIn(SECRET, rendered)
         self.assertTrue(any("Direct provider quota" in note for note in notes))
@@ -287,6 +311,588 @@ class CredentialSourceTests(unittest.TestCase):
         with patch.object(qa, "_secret", return_value=None):
             self.assertIsNone(qa.credential("copilot"))
             self.assertIsNone(qa.credential("zai"))
+
+
+# --- new providers: anthropic / claude-directsdk / gemini / antigravity ------
+
+
+def make_window(label, used_percent, *, reset_at=None, detail=None, scope="account"):
+    return types.SimpleNamespace(
+        label=label,
+        used_percent=used_percent,
+        reset_at=reset_at,
+        detail=detail,
+        scope=scope,
+    )
+
+
+def make_snapshot(*, windows=(), unavailable_reason=None, provider="anthropic"):
+    return types.SimpleNamespace(
+        provider=provider,
+        source="test",
+        fetched_at=None,
+        windows=tuple(windows),
+        details=(),
+        unavailable_reason=unavailable_reason,
+    )
+
+
+class RecordingOpener:
+    """Fake transport that records every request and answers by URL fragment."""
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(request)
+        for fragment, payload in self.responses.items():
+            if fragment in request.full_url:
+                if isinstance(payload, BaseException):
+                    raise payload
+                return FakeResponse(payload)
+        raise AssertionError("unexpected URL: " + request.full_url)
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    """urllib HTTPError stand-in that does not leak a ResourceWarning at GC."""
+    error = urllib.error.HTTPError(
+        "https://api.anthropic.com/x", code, "err", email.message.Message(), io.BytesIO(b"")
+    )
+    error.close()
+    return error
+
+
+class HookCase(unittest.TestCase):
+    """Hook adapters memoise for 60 s: every test starts from a clean memo."""
+
+    def setUp(self):
+        qa.clear_hook_memo()
+        self.addCleanup(qa.clear_hook_memo)
+
+
+class AnthropicAdapterTests(HookCase):
+    # Built at runtime on purpose: this suite must never carry a contiguous
+    # credential-shaped literal (the environment's filter would rewrite it).
+    OAUTH_TOKEN = chr(115) + chr(107) + "-ant-oat" + SECRET
+    API_KEY = chr(115) + chr(107) + "-ant-api" + SECRET
+
+    def test_snapshot_windows_are_copied_straight_through(self):
+        """used_percent is 0..100: 1.0 must stay 1 %, never become 100 %."""
+        snapshot = make_snapshot(
+            windows=[
+                make_window(
+                    "Current session",
+                    1.0,
+                    reset_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                ),
+                make_window("Opus week", 42.5, detail="critical", scope="model"),
+                make_window("No data", None),
+            ]
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            card = qa.fetch_anthropic_card(self.OAUTH_TOKEN)
+        self.assertEqual(hook.call_count, 1)
+        self.assertEqual(card["provider"], "anthropic")
+        self.assertEqual(card["label"], "Claude (Anthropic)")
+        self.assertTrue(card["active"])
+        self.assertEqual(len(card["windows"]), 2)
+        session, weekly = card["windows"]
+        self.assertEqual(session["used"], 1.0)
+        self.assertLess(session["used"], 2)  # the <=1 -> x100 heuristic is forbidden
+        self.assertEqual(session["remainingPct"], 99.0)
+        self.assertEqual((session["limit"], session["unit"]), (100, "percent"))
+        self.assertEqual(session["resetAt"], "2026-12-01T00:00:00Z")
+        self.assertEqual(weekly["used"], 42.5)
+        self.assertEqual(weekly["remainingPct"], 57.5)
+        self.assertEqual(weekly["status"], "critical")
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_failed_hook_401_becomes_login_expired(self):
+        def fake(slug, on_error: Any = None, api_key: Any = None):
+            on_error(http_error(401))
+            return None
+
+        with patch.object(qa, "_fetch_usage_snapshot", side_effect=fake):
+            card = qa.fetch_anthropic_card(self.OAUTH_TOKEN)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "login-expired")
+        self.assertEqual(card["windows"][0]["status"], "login-expired")
+
+    def test_failed_hook_surfaces_only_the_exception_type(self):
+        def fake(slug, on_error: Any = None, api_key: Any = None):
+            on_error(RuntimeError("token=" + SECRET + " leaked in the message"))
+            return None
+
+        with patch.object(qa, "_fetch_usage_snapshot", side_effect=fake):
+            card = qa.fetch_anthropic_card(self.OAUTH_TOKEN)
+        self.assertEqual(card["error"], "RuntimeError")
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_api_key_snapshot_is_reported_not_quoted(self):
+        snapshot = make_snapshot(
+            unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts."
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot):
+            card = qa.fetch_anthropic_card(self.API_KEY)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "api-key-has-no-quota-endpoint")
+        self.assertEqual(card["windows"][0]["status"], "api-key-has-no-quota-endpoint")
+
+    def test_direct_get_fallback_maps_legacy_windows(self):
+        """Hook unusable -> GET /api/oauth/usage with the Claude Code headers."""
+        opener = RecordingOpener(
+            {
+                "api/oauth/usage": {
+                    "five_hour": {"utilization": 1.0, "resets_at": "2026-12-01T00:00:00Z"},
+                    "seven_day": {"utilization": 35.0, "resets_at": "2026-12-07T00:00:00Z"},
+                    "seven_day_opus": None,
+                }
+            }
+        )
+
+        def broken_hook(slug, on_error: Any = None, api_key: Any = None):
+            raise ImportError("agent is not importable here")
+
+        with patch.object(qa, "_fetch_usage_snapshot", side_effect=broken_hook):
+            card = qa.fetch_anthropic_card(self.OAUTH_TOKEN, opener=opener)
+        self.assertTrue(card["active"])
+        session, week = card["windows"]
+        self.assertEqual(session["used"], 1.0)  # never scaled to 100
+        self.assertEqual(session["remainingPct"], 99.0)
+        self.assertEqual(week["used"], 35.0)
+        self.assertEqual(len(opener.requests), 1)
+        headers = {key.lower(): value for key, value in opener.requests[0].headers.items()}
+        self.assertEqual(headers["authorization"], "Bearer " + self.OAUTH_TOKEN)
+        self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
+        self.assertEqual(headers["user-agent"], "claude-code/2.1.0")
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_direct_get_prefers_limits_and_extra_usage(self):
+        opener = RecordingOpener(
+            {
+                "api/oauth/usage": {
+                    "limits": [
+                        {
+                            "kind": "weekly_scoped",
+                            "percent": 12,
+                            "severity": "normal",
+                            "resets_at": "2026-12-07T00:00:00Z",
+                            "scope": {"model": {"display_name": "Fable"}},
+                        },
+                        {"kind": "weekly_all", "percent": None},
+                    ],
+                    "extra_usage": {
+                        "is_enabled": True,
+                        "utilization": None,
+                        "used_credits": 12.5,
+                        "monthly_limit": 100.0,
+                    },
+                }
+            }
+        )
+        card = qa.fetch_anthropic(self.OAUTH_TOKEN, opener=opener)
+        self.assertTrue(card["active"])
+        self.assertEqual([w["label"] for w in card["windows"]], ["Fable week", "Extra usage"])
+        self.assertEqual(card["windows"][0]["used"], 12)
+        self.assertEqual(card["windows"][0]["status"], "normal")
+        self.assertEqual(card["windows"][1]["used"], 12.5)
+
+    def test_direct_get_401_is_login_expired(self):
+        opener = RecordingOpener(
+            {"api/oauth/usage": http_error(401)}
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", side_effect=ImportError):
+            card = qa.fetch_anthropic_card(self.OAUTH_TOKEN, opener=opener)
+        self.assertEqual(card["error"], "login-expired")
+
+    def test_no_credential_at_all_is_explicit(self):
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=None), \
+             patch.object(qa, "_resolve_anthropic_token_value", return_value=None), \
+             patch.object(qa, "_secret", return_value=None):
+            card = qa.fetch_anthropic_card(None)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "no-credentials")
+
+
+class ClaudeDirectSDKTests(HookCase):
+    SLUG = "claude-subscription-directsdk-experimental"
+
+    def test_provider_id_is_the_full_slug(self):
+        snapshot = make_snapshot(
+            provider=self.SLUG,
+            windows=[make_window("Current week", 32.7, reset_at=datetime(2026, 12, 7, tzinfo=timezone.utc))],
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            card = qa.fetch_claude_directsdk_card()
+        self.assertEqual(hook.call_args.args[0], self.SLUG)
+        self.assertEqual(card["provider"], self.SLUG)
+        self.assertEqual(card["label"], "Claude DirectSDK")
+        self.assertTrue(card["active"])
+        window = card["windows"][0]
+        self.assertEqual((window["used"], window["limit"], window["remainingPct"]), (32.7, 100, 67.3))
+        self.assertEqual(window["unit"], "percent")
+        self.assertEqual(window["resetAt"], "2026-12-07T00:00:00Z")
+
+    def test_unavailable_reason_becomes_the_card_reason(self):
+        snapshot = make_snapshot(
+            provider=self.SLUG, unavailable_reason="no Claude subscription login found (run `claude` and log in)"
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot):
+            card = qa.fetch_claude_directsdk_card()
+        self.assertFalse(card["active"])
+        self.assertIn("no Claude subscription login found", card["error"])
+        self.assertEqual(card["windows"][0]["status"], card["error"])
+
+    def test_hook_failure_without_reason_is_explicit(self):
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=None):
+            card = qa.fetch_claude_directsdk_card()
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "no-quota-source")
+
+    def test_hook_exception_surfaces_type_name_only(self):
+        with patch.object(qa, "_fetch_usage_snapshot", side_effect=OSError("leaked " + SECRET)):
+            card = qa.fetch_claude_directsdk_card()
+        self.assertEqual(card["error"], "OSError")
+        self.assertNotIn(SECRET, json.dumps(card))
+
+
+class GeminiAdapterTests(HookCase):
+    REFRESH = "test-refresh-" + SECRET
+    ACCESS = "test-access-" + SECRET
+
+    @staticmethod
+    def _responses(*, load=None, quota=None, token=None):
+        return {
+            "googleapis.com/token": token or {"access_token": "test-access-" + SECRET, "expires_in": 3600},
+            "loadCodeAssist": load
+            if load is not None
+            else {
+                "currentTier": {"id": "standard-tier", "name": "Standard"},
+                "cloudaicompanionProject": "proj-1",
+            },
+            "retrieveUserQuota": quota
+            if quota is not None
+            else {
+                "buckets": [
+                    {"modelId": "gemini-3.5-pro", "remainingFraction": 0.25, "resetTime": "2026-08-22T00:00:00Z"},
+                    {"modelId": "broken", "remainingFraction": 5},
+                    "not-a-bucket",
+                ]
+            },
+        }
+
+    def test_refresh_then_buckets_map_to_windows(self):
+        opener = RecordingOpener(self._responses())
+        card = qa.fetch_gemini(self.REFRESH, opener=opener)
+        self.assertTrue(card["active"])
+        self.assertEqual(card["provider"], "gemini")
+        self.assertEqual(card["label"], "Gemini")
+        self.assertEqual(len(card["windows"]), 1)
+        window = card["windows"][0]
+        self.assertEqual((window["id"], window["label"]), ("gemini-3.5-pro", "gemini-3.5-pro"))
+        self.assertEqual((window["used"], window["limit"], window["remainingPct"]), (75.0, 100, 25.0))
+        self.assertEqual(window["unit"], "percent")
+        self.assertEqual(window["resetAt"], "2026-08-22T00:00:00Z")
+        self.assertEqual(window["status"], "Standard")
+
+        self.assertEqual(len(opener.requests), 3)
+        token_request = opener.requests[0]
+        self.assertTrue(token_request.full_url.startswith("https://oauth2.googleapis.com/token"))
+        body = token_request.data.decode("utf-8")
+        self.assertIn("grant_type=refresh_token", body)
+        self.assertIn(qa.GEMINI_CLIENT_ID, body)
+        self.assertIn(urllib.parse.quote(self.REFRESH), body)
+        for request in opener.requests[1:]:
+            headers = {key.lower(): value for key, value in request.headers.items()}
+            self.assertEqual(headers["authorization"], "Bearer " + self.ACCESS)
+            self.assertNotIn(self.REFRESH, request.data.decode("utf-8"))
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_refresh_response_with_rotated_token_is_ignored(self):
+        """Google does not rotate on refresh; a new refresh_token is never stored."""
+        rotated = "rotated-" + SECRET
+        opener = RecordingOpener(
+            self._responses(token={"access_token": "test-access-" + SECRET, "refresh_token": rotated})
+        )
+        card = qa.fetch_gemini(self.REFRESH, opener=opener)
+        self.assertTrue(card["active"])
+        self.assertEqual(len(opener.requests), 3)  # refresh, load, quota — no extra call
+        self.assertNotIn(rotated, json.dumps(card))
+
+    def test_api_key_only_has_no_quota_endpoint(self):
+        card = qa.fetch_gemini(None, api_key="AIza" + SECRET)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "api-key-has-no-quota-endpoint")
+        self.assertNotIn(SECRET, json.dumps(card))
+
+    def test_no_credential_is_explicit(self):
+        card = qa.fetch_gemini(None, opener=RecordingOpener({}))
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "no-credentials")
+
+    def test_refresh_failure_is_a_reason_card(self):
+        opener = RecordingOpener({"googleapis.com/token": urllib.error.URLError("refused")})
+        card = qa.fetch_gemini(self.REFRESH, opener=opener)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "token-refresh-failed")
+
+    def test_free_tier_is_retired(self):
+        for load in (
+            {"currentTier": {"id": "free-tier", "name": "Free"}},
+            {"currentTier": {"id": "standard-tier", "name": "Standard"},
+             "ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "UNSUPPORTED_CLIENT"}]},
+        ):
+            opener = RecordingOpener(self._responses(load=load))
+            card = qa.fetch_gemini(self.REFRESH, opener=opener)
+            self.assertEqual(card["error"], "free-tier-retired")
+            self.assertFalse(card["active"])
+
+    def test_no_buckets_is_consumer_tier_deprecated(self):
+        opener = RecordingOpener(self._responses(quota={}))
+        card = qa.fetch_gemini(self.REFRESH, opener=opener)
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "consumer-tier-deprecated")
+
+    def test_module_never_reads_or_writes_another_tools_login(self):
+        source = ADAPTER_FILE.read_text(encoding="utf-8")
+        for banned in ("oauth_creds", "credentials.json", ".gemini", "keychain", "write_text", "os.replace"):
+            self.assertNotIn(banned, source)
+
+
+class AntigravityAdapterTests(HookCase):
+    def test_without_a_registered_provider(self):
+        with patch.object(qa, "_provider_registered", return_value=False):
+            card = qa.fetch_antigravity_card()
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "no-antigravity-provider")
+        self.assertEqual(card["windows"][0]["status"], "no-antigravity-provider")
+
+    def test_first_registered_slug_is_used(self):
+        snapshot = make_snapshot(
+            provider="antigravity-oauth",
+            windows=[make_window("Gemini (Weekly)", 67.0, reset_at=datetime(2026, 12, 7, tzinfo=timezone.utc))],
+        )
+        with patch.object(
+            qa, "_provider_registered", side_effect=lambda slug: slug == "antigravity-oauth"
+        ), patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            card = qa.fetch_antigravity_card()
+        self.assertEqual(hook.call_args.args[0], "antigravity-oauth")
+        self.assertEqual(card["provider"], "antigravity")
+        self.assertEqual(card["label"], "Antigravity")
+        self.assertTrue(card["active"])
+        window = card["windows"][0]
+        self.assertEqual((window["used"], window["remainingPct"]), (67.0, 33.0))
+        self.assertEqual(window["unit"], "percent")
+
+    def test_snapshot_reason_is_carried_verbatim(self):
+        snapshot = make_snapshot(unavailable_reason="agy is signed out")
+        with patch.object(qa, "_provider_registered", side_effect=lambda slug: slug.endswith("directsdk")), \
+             patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot):
+            card = qa.fetch_antigravity_card()
+        self.assertFalse(card["active"])
+        self.assertEqual(card["error"], "agy is signed out")
+
+    def test_registered_but_without_windows_is_explicit(self):
+        with patch.object(qa, "_provider_registered", side_effect=lambda slug: True), \
+             patch.object(qa, "_fetch_usage_snapshot", return_value=make_snapshot(windows=())):
+            card = qa.fetch_antigravity_card()
+        self.assertEqual(card["error"], "no-antigravity-provider")
+
+
+class HookMemoTests(HookCase):
+    def test_two_calls_invoke_the_hook_once(self):
+        snapshot = make_snapshot(windows=[make_window("Weekly", 10.0)])
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            first = qa.fetch_claude_directsdk_card()
+            second = qa.fetch_claude_directsdk_card()
+        self.assertEqual(hook.call_count, 1)
+        self.assertEqual(first["windows"], second["windows"])
+        qa.clear_hook_memo()
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            qa.fetch_claude_directsdk_card()
+        self.assertEqual(hook.call_count, 1)
+
+    def test_memo_returns_independent_copies(self):
+        snapshot = make_snapshot(windows=[make_window("Weekly", 10.0)])
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot):
+            first = qa.fetch_claude_directsdk_card()
+            first["windows"][0]["used"] = 99.0
+            second = qa.fetch_claude_directsdk_card()
+        self.assertEqual(second["windows"][0]["used"], 10.0)
+
+    def test_anthropic_hook_is_memoised_too(self):
+        snapshot = make_snapshot(windows=[make_window("Current week", 5.0)])
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot) as hook:
+            qa.fetch_anthropic_card("oauth-" + SECRET)
+            qa.fetch_anthropic_card("oauth-" + SECRET)
+        self.assertEqual(hook.call_count, 1)
+
+
+class ProviderStatusTests(unittest.TestCase):
+    """provider_status(): local only, names never values, stable reason codes."""
+
+    def setUp(self):
+        for name, value in (
+            ("_secret", lambda *_: None),
+            ("_anthropic_pool_has_credential", lambda: False),
+            ("_provider_registered", lambda *_: False),
+            ("_claude_cli_available", lambda: False),
+        ):
+            patcher = patch.object(qa, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _row(self, provider_id, rows=None):
+        rows = qa.provider_status() if rows is None else rows
+        return next(row for row in rows if row["id"] == provider_id)
+
+    def test_registry_and_adapters_stay_in_sync(self):
+        self.assertEqual([name for name, _l, _f in qa.ADAPTERS], list(qa.PROVIDER_IDS))
+        self.assertEqual(
+            [label for _n, label, _f in qa.ADAPTERS],
+            [entry["label"] for entry in qa.PROVIDERS],
+        )
+        self.assertEqual(
+            qa.HOOK_PROVIDERS,
+            {"anthropic", "claude-subscription-directsdk-experimental", "antigravity"},
+        )
+
+    def test_rows_cover_every_provider_with_stable_reasons(self):
+        rows = qa.provider_status()
+        self.assertEqual([row["id"] for row in rows], list(qa.PROVIDER_IDS))
+        self.assertTrue(all(row["hasCredential"] is False for row in rows))
+        self.assertEqual(self._row("anthropic", rows)["reason"], "no-credentials")
+        self.assertEqual(
+            self._row("claude-subscription-directsdk-experimental", rows)["reason"], "no-provider"
+        )
+        self.assertEqual(self._row("gemini", rows)["reason"], "no-credentials")
+        self.assertEqual(self._row("antigravity", rows)["reason"], "no-antigravity-provider")
+        self.assertNotIn("reason", self._row("deepseek", rows))  # legacy rows carry no reason
+        self.assertEqual(self._row("gemini", rows)["env"], ["GEMINI_OAUTH_REFRESH_TOKEN"])
+        self.assertEqual(self._row("claude-subscription-directsdk-experimental", rows)["env"], [])
+
+    def test_anthropic_declared_token_or_pool_credential(self):
+        with patch.object(
+            qa, "_secret", side_effect=lambda n: SECRET if n == "CLAUDE_CODE_OAUTH_TOKEN" else None
+        ):
+            row = self._row("anthropic")
+        self.assertTrue(row["hasCredential"])
+        self.assertNotIn("reason", row)
+
+        with patch.object(
+            qa, "_secret", side_effect=lambda n: SECRET if n == "ANTHROPIC_TOKEN" else None
+        ):
+            self.assertTrue(self._row("anthropic")["hasCredential"])
+
+        with patch.object(qa, "_secret", lambda *_: None), \
+             patch.object(qa, "_anthropic_pool_has_credential", lambda: True):
+            row = self._row("anthropic")
+        self.assertTrue(row["hasCredential"])
+        self.assertNotIn("reason", row)
+        self.assertNotIn(SECRET, json.dumps(qa.provider_status()))
+
+    def test_claude_directsdk_needs_registration_and_binary(self):
+        slug = qa.CLAUDE_DIRECTSDK_PROVIDER
+        with patch.object(qa, "_provider_registered", lambda candidate: candidate == slug), \
+             patch.object(qa, "_claude_cli_available", lambda: True):
+            row = self._row(slug)
+        self.assertTrue(row["hasCredential"])
+        self.assertNotIn("reason", row)
+
+        with patch.object(qa, "_provider_registered", lambda candidate: candidate == slug), \
+             patch.object(qa, "_claude_cli_available", lambda: False):
+            row = self._row(slug)
+        self.assertFalse(row["hasCredential"])
+        self.assertEqual(row["reason"], "no-claude-binary")
+
+        with patch.object(qa, "_provider_registered", lambda *_: False), \
+             patch.object(qa, "_claude_cli_available", lambda: True):
+            row = self._row(slug)
+        self.assertFalse(row["hasCredential"])
+        self.assertEqual(row["reason"], "no-provider")
+
+    def test_gemini_refresh_token_beats_api_key_reason(self):
+        with patch.object(
+            qa, "_secret", side_effect=lambda n: SECRET if n == "GEMINI_OAUTH_REFRESH_TOKEN" else None
+        ):
+            row = self._row("gemini")
+        self.assertTrue(row["hasCredential"])
+        self.assertNotIn("reason", row)
+
+        for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            with patch.object(qa, "_secret", side_effect=lambda n, _v=name: SECRET if n == _v else None):
+                row = self._row("gemini")
+            self.assertFalse(row["hasCredential"])
+            self.assertEqual(row["reason"], "api-key-has-no-quota-endpoint")
+
+        with patch.object(qa, "_secret", lambda *_: None):
+            row = self._row("gemini")
+        self.assertFalse(row["hasCredential"])
+        self.assertEqual(row["reason"], "no-credentials")
+
+    def test_antigravity_needs_a_registered_slug(self):
+        with patch.object(qa, "_provider_registered", lambda slug: slug in qa.ANTIGRAVITY_SLUGS):
+            row = self._row("antigravity")
+        self.assertTrue(row["hasCredential"])
+        self.assertNotIn("reason", row)
+
+        with patch.object(qa, "_provider_registered", lambda slug: slug not in qa.ANTIGRAVITY_SLUGS):
+            row = self._row("antigravity")
+        self.assertFalse(row["hasCredential"])
+        self.assertEqual(row["reason"], "no-antigravity-provider")
+
+
+class CollectHookTests(HookCase):
+    def test_hook_providers_run_without_a_credential(self):
+        with patch.object(qa, "credential", lambda provider: None), \
+             patch.object(qa, "_secret", lambda *_: None), \
+             patch.object(qa, "_fetch_usage_snapshot", return_value=None) as hook, \
+             patch.object(qa, "_provider_registered", return_value=False):
+            cards, _notes = qa.collect_direct_cards()
+        self.assertEqual(
+            [card["provider"] for card in cards],
+            ["anthropic", "claude-subscription-directsdk-experimental", "antigravity"],
+        )
+        self.assertTrue(all(card["active"] is False for card in cards))
+        errors = {card["provider"]: card["error"] for card in cards}
+        self.assertEqual(errors["anthropic"], "no-credentials")
+        self.assertEqual(errors["claude-subscription-directsdk-experimental"], "no-quota-source")
+        self.assertEqual(errors["antigravity"], "no-antigravity-provider")
+        self.assertEqual(hook.call_count, 2)  # anthropic + claude; antigravity never registers
+
+    def test_enabled_selection_still_gates_hooks(self):
+        with patch.object(qa, "credential", lambda provider: None), \
+             patch.object(qa, "_fetch_usage_snapshot", side_effect=AssertionError("no probe expected")) as hook, \
+             patch.object(qa, "_provider_registered", side_effect=AssertionError("no probe expected")) as registered:
+            cards, _notes = qa.collect_direct_cards(enabled=["deepseek"])
+        self.assertEqual(cards, [])
+        hook.assert_not_called()
+        registered.assert_not_called()
+
+
+class CollectBudgetTests(HookCase):
+    def test_slow_hook_becomes_a_timeout_card(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(token, opener=None, **kwargs):
+            release.wait(5.0)
+            return {"id": "antigravity", "provider": "antigravity", "label": "Antigravity",
+                    "active": True, "windows": []}
+
+        adapters = (("antigravity", "Antigravity", slow),)
+        started = time.monotonic()
+        with patch.object(qa, "ADAPTERS", adapters), \
+             patch.object(qa, "credential", lambda provider: None), \
+             patch.object(qa, "COLLECT_BUDGET_S", 0.2):
+            cards, notes = qa.collect_direct_cards()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["error"], "timeout")
+        self.assertEqual(cards[0]["windows"][0]["status"], "timeout")
+        self.assertTrue(any("timeout" in note for note in notes))
 
 
 if __name__ == "__main__":

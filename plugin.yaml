@@ -1,5 +1,5 @@
 name: hermes-quota-live
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 description: Real provider quota inside Hermes Desktop, only for the services you have
 author: Felipe González
@@ -11,10 +11,15 @@ requires_hermes: ">=0.23.0"
 platforms: []
 requires_env: []
 optional_env:
+  - ANTHROPIC_TOKEN
+  - CLAUDE_CODE_OAUTH_TOKEN
   - DEEPSEEK_API_KEY
+  - GEMINI_API_KEY
+  - GEMINI_OAUTH_REFRESH_TOKEN
   - GH_TOKEN
   - GITHUB_TOKEN
   - GLM_API_KEY
+  - GOOGLE_API_KEY
   - OPENCODE_GO_API_KEY
-  - OPENROUTER_API_KEY
   - OPENCODE_WORKSPACE_ID
+  - OPENROUTER_API_KEY

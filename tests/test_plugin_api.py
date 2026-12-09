@@ -559,6 +559,22 @@ class ProviderSelectionTests(unittest.TestCase):
         self.assertFalse(row["active"])
         self.assertIn("HTTPError", row["detail"])
 
+    def test_provider_rows_carry_the_reason_code(self):
+        status = [
+            {"id": "gemini", "label": "Gemini", "env": ["GEMINI_OAUTH_REFRESH_TOKEN"],
+             "hasCredential": False, "reason": "api-key-has-no-quota-endpoint"},
+            {"id": "antigravity", "label": "Antigravity", "env": [],
+             "hasCredential": False, "reason": "no-antigravity-provider"},
+        ]
+        snap = api.build_snapshot(
+            "7d", force=True, opener=FakeOpener({}), db_path=self.db,
+            direct_fetcher=lambda: ([], [], status),
+        )
+        rows = {row["id"]: row for row in snap["providers"]}
+        self.assertEqual(rows["gemini"]["reason"], "api-key-has-no-quota-endpoint")
+        self.assertEqual(rows["antigravity"]["reason"], "no-antigravity-provider")
+        self.assertFalse(rows["gemini"]["hasCredential"])
+
     def test_prefs_are_validated_and_persisted(self):
         response = self.client.post(
             PREFIX + "/prefs",

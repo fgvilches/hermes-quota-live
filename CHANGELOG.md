@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 — 2026-12-09
+
+- **Cuatro proveedores nuevos**: **Claude (Anthropic)** por el endpoint OAuth de uso
+  (`GET https://api.anthropic.com/api/oauth/usage`) resuelto con la credencial que Hermes ya
+  guarda (`agent.account_usage.fetch_account_usage`), con fallback directo si declarás
+  `CLAUDE_CODE_OAUTH_TOKEN`; **Claude DirectSDK** por el hook del plugin
+  `claude-subscription-directsdk-experimental` (los límites reales que reporta Claude Code);
+  **Gemini** por Gemini Code Assist `retrieveUserQuota` con un `GEMINI_OAUTH_REFRESH_TOKEN`
+  declarado a Hermes; y **Antigravity** por el hook `fetch_account_usage` del primer plugin de
+  Antigravity instalado.
+- Cada proveedor nuevo respeta el modelo de 0.2.0: sin credencial no se consulta y aparece en la
+  tuerca con su motivo (`no-credentials`, `api-key-has-no-quota-endpoint`,
+  `no-antigravity-provider`, `login-expired`, …). Si está habilitado y no puede reportar, la
+  tarjeta dice **por qué** en vez de inventar un número.
+- Los porcentajes de los hooks de cuenta se usan tal cual (0..100): se elimina la heurística
+  `<= 1 → ×100` (issue upstream #145660).
+- Los hooks lentos (Claude Code, Antigravity, Anthropic) se memoizan 60 s por slug y el lote
+  completo se acota a ~9 s, para que el panel no lance un proceso nuevo cada 30 s.
+- Seguridad: el plugin no abre `.env`, `auth.json`, el login de Claude Code, `~/.gemini` ni ningún
+  store de credenciales; el refresh de Gemini ocurre en memoria contra el endpoint público de
+  Google y el access token se descarta. Lo único que escribe sigue siendo
+  `~/.hermes/quota-live-prefs.json` (booleanos, sin secretos).
+- Tests: 70 unitarios, sin secretos ni HTTP real.
+
 ## 0.2.0 — 2026-11-30
 
 - **DeepSeek**: nueva tarjeta con el saldo real de la cuenta directa

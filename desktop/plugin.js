@@ -318,8 +318,18 @@ function QuotaTab({ data, now, mode, onMode }) {
 
 // -- ajustes: qué servicios tengo ---------------------------------------------
 
+/** Short English text for the backend's stable reason codes (else verbatim). */
+function reasonLabel(reason) {
+  if (reason === 'no-credentials') return 'no credential'
+  if (reason === 'api-key-has-no-quota-endpoint') return 'API key exposes no quota'
+  if (reason === 'no-antigravity-provider') return 'no Antigravity provider installed'
+  if (reason === 'no-claude-binary' || reason === 'no-provider') return 'Claude Code not found'
+  return reason
+}
+
 function providerHint(row) {
   if (!row) return ''
+  if (row.reason) return reasonLabel(row.reason)
   const env = Array.isArray(row.env) ? row.env.join(' / ') : ''
   if (!row.hasCredential) return env ? `no key · ${env}` : 'no key'
   if (row.detail) return row.detail

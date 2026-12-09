@@ -5,8 +5,9 @@ Mounted by Hermes at /api/plugins/hermes-quota/ (dashboard/manifest.json declare
 
 Sources, in priority order:
   * direct provider APIs (DeepSeek, OpenCode Go, OpenRouter, GitHub Copilot,
-    Z.ai) using the active profile's secret scope — the only source of quota
-    cards;
+    Z.ai, plus the subscription providers Claude/Anthropic, Claude DirectSDK,
+    Gemini and Antigravity, which run through Hermes' own account-usage hooks)
+    using the active profile's secret scope — the only source of quota cards;
   * opencode-quota-gui (OQG) on 127.0.0.1:4144, opt-in only (it requires
     OpenCode >=2.0.16 and cannot serve real quota with older CLIs);
   * the active profile's ~/.hermes/state.db (read-only SQLite) for real usage
@@ -63,6 +64,10 @@ FALLBACK_PROVIDERS = (
     ("openrouter", "OpenRouter"),
     ("copilot", "GitHub Copilot"),
     ("zai", "Z.ai GLM"),
+    ("anthropic", "Claude (Anthropic)"),
+    ("claude-subscription-directsdk-experimental", "Claude DirectSDK"),
+    ("gemini", "Gemini"),
+    ("antigravity", "Antigravity"),
 )
 #: Panel settings: which providers the user keeps. ``hidden`` is never probed;
 #: ``shown`` keeps a provider whose API answered "no plan/no subscription".
@@ -158,7 +163,13 @@ def call_with_profile_secrets(callback: Callable[[], Any]) -> Any:
         )
     except Exception:  # runtime without the scope module (e.g. isolated tests)
         return callback()
-    if current_secret_scope() is not None:
+    try:
+        if current_secret_scope() is not None:
+            return callback()
+    except Exception:
+        # The scope module imports but its backend is broken in this process
+        # (e.g. a gateway-only module missing outside the host): run the
+        # callback unscooped rather than losing the whole direct-quota pass.
         return callback()
     token = None
     try:
@@ -292,6 +303,9 @@ def provider_rows(
             "enabled": provider_id not in hidden,
             "forced": provider_id in shown,
         }
+        reason = _text(status.get("reason"))
+        if reason:
+            entry["reason"] = reason
         card = card_by_provider.get(provider_id)
         if card is not None:
             entry["active"] = card.get("active") is not False
