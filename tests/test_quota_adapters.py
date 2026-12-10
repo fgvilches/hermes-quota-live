@@ -326,13 +326,13 @@ def make_window(label, used_percent, *, reset_at=None, detail=None, scope="accou
     )
 
 
-def make_snapshot(*, windows=(), unavailable_reason=None, provider="anthropic"):
+def make_snapshot(*, windows=(), unavailable_reason=None, provider="anthropic", details=()):
     return types.SimpleNamespace(
         provider=provider,
         source="test",
         fetched_at=None,
         windows=tuple(windows),
-        details=(),
+        details=tuple(details),
         unavailable_reason=unavailable_reason,
     )
 
@@ -543,6 +543,22 @@ class ClaudeDirectSDKTests(HookCase):
         self.assertFalse(card["active"])
         self.assertIn("no Claude subscription login found", card["error"])
         self.assertEqual(card["windows"][0]["status"], card["error"])
+
+    def test_extra_usage_credit_pot_becomes_a_window(self):
+        snapshot = make_snapshot(
+            provider=self.SLUG,
+            windows=[],
+            details=["Extra usage: 181.00 / 20000.00 USD"],
+        )
+        with patch.object(qa, "_fetch_usage_snapshot", return_value=snapshot):
+            card = qa.fetch_claude_directsdk_card()
+        self.assertTrue(card["active"])
+        window = card["windows"][0]
+        self.assertEqual(window["id"], "extra_usage")
+        self.assertEqual(window["label"], "Extra usage (USD)")
+        self.assertEqual(window["unit"], "usd")
+        self.assertEqual((window["used"], window["limit"]), (1.81, 200.0))
+        self.assertAlmostEqual(window["remainingPct"], 99.09, places=2)
 
     def test_hook_failure_without_reason_is_explicit(self):
         with patch.object(qa, "_fetch_usage_snapshot", return_value=None):

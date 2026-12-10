@@ -876,6 +876,57 @@ def fetch_anthropic_card(token: Optional[str] = None, opener: Optional[Opener] =
 
 CLAUDE_DIRECTSDK_PROVIDER = "claude-subscription-directsdk-experimental"
 CLAUDE_DIRECTSDK_LABEL = "Claude DirectSDK"
+_EXTRA_USAGE_RE = re.compile(
+    r"Extra usage:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]{3})?"
+)
+#: Claude reports the credit pot in minor units; these currencies have two
+#: decimals, so the pair is divided by 100 before it becomes an amount window.
+_TWO_DECIMAL_CURRENCIES = frozenset({"USD", "EUR", "GBP", "BRL", "MXN", "CAD", "AUD"})
+
+
+def _extra_usage_windows(details: Any) -> List[Dict[str, Any]]:
+    """Credit-pot line from the provider hook -> one window.
+
+    Enterprise Claude plans have no session/weekly limits: Claude Code reports
+    a spend cap instead, and the provider hook carries it as a detail string
+    (``Extra usage: 181.00 / 20000.00 USD``). Both numbers share one scale, so
+    the ratio is exact without guessing the currency exponent. Claude's
+    ``extra_usage.used_credits``/``monthly_limit`` are minor units (the raw
+    ``spend`` block carries ``amount_minor`` with ``exponent: 2``), so for a
+    two-decimal currency the pair is rendered as an amount window.
+    """
+    for line in details or ():
+        match = _EXTRA_USAGE_RE.search(str(line))
+        if not match:
+            continue
+        used, cap = _num(match.group(1)), _num(match.group(2))
+        if used is None or not cap:
+            continue
+        percent = max(0.0, min(100.0, 100.0 * float(used) / float(cap)))
+        currency = (match.group(3) or "USD").upper()
+        if currency in _TWO_DECIMAL_CURRENCIES and float(used).is_integer() and float(cap).is_integer():
+            return [
+                _window(
+                    "extra_usage",
+                    "Extra usage (%s)" % currency,
+                    used=round(float(used) / 100.0, 2),
+                    limit=round(float(cap) / 100.0, 2),
+                    remaining_pct=round(100.0 - percent, 2),
+                    unit=currency.lower(),
+                )
+            ]
+        return [
+            _window(
+                "extra_usage",
+                "Extra usage (%s)" % currency,
+                used=round(percent, 2),
+                limit=100,
+                remaining_pct=round(100.0 - percent, 2),
+                unit="percent",
+                status="%s / %s %s" % (match.group(1), match.group(2), currency),
+            )
+        ]
+    return []
 
 
 def _directsdk_card(opener: Optional[Opener]) -> Dict[str, Any]:
@@ -894,12 +945,17 @@ def _directsdk_card(opener: Optional[Opener]) -> Dict[str, Any]:
         )
     if snapshot is not None:
         windows = _snapshot_windows(snapshot)
+        if not windows:
+            # Enterprise plans have no session/weekly limits: Claude Code reports
+            # only a credit pot, which the provider hook carries as a detail line.
+            windows = _extra_usage_windows(getattr(snapshot, "details", ()))
         if windows:
             # provider id MUST be the full slug so it de-dupes with other cards.
             return _card(CLAUDE_DIRECTSDK_PROVIDER, CLAUDE_DIRECTSDK_LABEL, windows, active=True)
     if errors:
         return _reason_card(CLAUDE_DIRECTSDK_PROVIDER, CLAUDE_DIRECTSDK_LABEL, _hook_error_reason(errors))
     return _reason_card(CLAUDE_DIRECTSDK_PROVIDER, CLAUDE_DIRECTSDK_LABEL, "no-quota-source")
+
 
 
 def fetch_claude_directsdk_card(token: Optional[str] = None, opener: Optional[Opener] = None) -> Dict[str, Any]:

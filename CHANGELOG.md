@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-10
+
+- **Claude DirectSDK en planes Enterprise**: esos planes no tienen ventanas de sesión/semana; Claude
+  Code reporta solo un pozo de créditos (`extra_usage`) que el hook del proveedor entrega como línea
+  de detalle. El panel ahora la convierte en una ventana real (`Extra usage (USD)`, p. ej. 1.81 / 200),
+  así la tarjeta deja de salir vacía.
+
 ## 0.3.0 — 2026-12-09
 
 - **Cuatro proveedores nuevos**: **Claude (Anthropic)** por el endpoint OAuth de uso
