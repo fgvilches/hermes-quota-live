@@ -68,8 +68,41 @@ explain the state:
 
 `provider_status()` (the `/providers` route) answers the same codes as `reason` for
 the dialog, with local checks only — declared secrets, Hermes' credential pool
-(`agent.credential_pool`, a published surface), `shutil.which('claude')`, and the
-provider registry. Nothing in it touches the network.
+(`agent.credential_pool`, a published surface), `shutil.which('claude')`, and
+the provider registry. Nothing in it touches the network.
+
+## Hermes-reported providers (generic source)
+
+`collect_hermes_usage_cards()` adds every provider Hermes itself already
+reports usage for — the same payload the Conduit app reads from
+`model.options` (`providers[].usage.windows`). It iterates `list_providers()`
+and, for each profile with usage support (`has_account_usage`), reads
+`agent.account_usage_cache`:
+
+- **Fresh snapshot** → one card per provider: `used_percent` (0..100) copied
+  straight through, `limit: 100`, `resetAt`, and `status` = the window's
+  detail or its non-`account` scope. A snapshot with no windows but a
+  credit-pot detail line (Claude enterprise plans) becomes an `extra_usage`
+  amount window through `_extra_usage_windows`.
+- **Missing or stale snapshot** → no card and no inline probe: the slug is
+  queued for **one** background `refresh_account_usage_async` call
+  (fire-and-forget), so this source adds no latency to a panel poll; the
+  reading appears on a later refresh once Hermes has fetched it.
+- Providers without a usage fetcher are skipped entirely, and any import or
+  runtime failure yields an empty list — the snapshot never depends on this
+  source.
+
+The source runs **outside** the secret executor (it needs no credentials) and
+is merged with a de-dupe on `provider`: the specific adapters above win, so
+Claude DirectSDK's `extra_usage` handling and every reason card stay intact,
+and the generic source contributes the providers no adapter knows — Codex,
+other plugins' directsdk logins, native subscription providers.
+
+`enabled` still rules the providers the gear lists: a provider unchecked in
+the settings is never resurrected from the cache. A slug the gear cannot list
+cannot be unchecked anywhere, so it is shown whenever Hermes has a fresh
+reading; no new ids are added to `PROVIDERS` and the settings dialog stays
+the same.
 
 ## Service selection
 

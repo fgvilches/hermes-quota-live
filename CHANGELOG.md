@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 — 2026-12-10
+
+- **Todas las cuotas, como la app Conduit**: el panel ahora lee también lo que Hermes ya publica en
+  `model.options` (`providers[].usage.windows`, vía `agent.account_usage_cache`). Aparecen solos los
+  proveedores que reportan uso — Codex, los DirectSDK de otros plugins, pools y proveedores nativos —
+  sin que el plugin conozca cada API. La lectura es solo de caché (cero latencia); si falta o está
+  vieja, se pide un refresco en background y la tarjeta aparece en el siguiente refresco del panel.
+
 ## 0.3.1 — 2026-12-10
 
 - **Claude DirectSDK en planes Enterprise**: esos planes no tienen ventanas de sesión/semana; Claude

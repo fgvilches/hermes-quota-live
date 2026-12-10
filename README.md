@@ -18,6 +18,7 @@ providers Hermes already uses.
 | Claude DirectSDK | Claude Code's own `get_usage` control request through the registered provider hook | percentages |
 | Gemini | Code Assist `loadCodeAssist` + `retrieveUserQuota` with the declared `GEMINI_OAUTH_REFRESH_TOKEN` | per-model percentages |
 | Antigravity | the first registered Antigravity provider hook (`antigravity-subscription-directsdk`, `antigravity-oauth`, `antigravity`) | percentages |
+| Hermes-reported providers | Hermes' own usage cache (`model.options` → `agent.account_usage_cache`), read-only, never a network wait | percentages |
 | Local usage | `~/.hermes/state.db`, read-only → analytics and models | no card |
 
 Only the services you have are shown: a provider is queried while it has a credential
@@ -38,6 +39,17 @@ stored per profile in `~/.hermes/quota-live-prefs.json`.
 
 NVIDIA does not expose a quota API; no provider gets invented windows.
 
+### Hermes-reported providers
+
+Any provider Hermes itself already publishes usage for in `model.options`
+appears automatically — including Codex, credential pools and other plugins'
+directsdk logins, and native subscription providers. These cards come from
+Hermes' in-process usage cache only: the panel never waits on the network for
+them, and a missing or stale reading is queued for a background refresh so it
+shows up on a later poll. The gear's selection still rules the providers it
+lists; a provider the gear cannot list is shown whenever Hermes has a fresh
+reading.
+
 ## Layout
 
 ```
@@ -50,7 +62,7 @@ dashboard/               # HTTP backend mounted at /api/plugins/hermes-quota-liv
 desktop/plugin.js        # desktop pane, tabs and status chip (plugin SDK)
 docs/                    # setup, providers and catalog notes
 scripts/                 # install.sh / verify.sh
-tests/                   # 70 tests, no secrets and no live HTTP
+tests/                   # 81 tests, no secrets and no live HTTP
 ```
 
 ## Quick start

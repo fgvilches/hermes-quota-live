@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import importlib.util
 import io
@@ -244,7 +245,8 @@ class DirectAdapterTests(unittest.TestCase):
 
     def test_collect_respects_the_enabled_selection(self):
         opener = opener_for({"user/balance": {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "3"}]}})
-        with patch.object(qa, "credential", lambda provider: SECRET), patch.object(
+        # hermes_runtime([]): the generic source sees no providers -> no network.
+        with hermes_runtime([]), patch.object(qa, "credential", lambda provider: SECRET), patch.object(
             qa, "_workspace_id", lambda: None
         ):
             cards, notes = qa.collect_direct_cards(opener=opener, enabled=["deepseek"])
@@ -277,7 +279,9 @@ class DirectAdapterTests(unittest.TestCase):
             "googleapis.com/token": urllib.error.URLError("refused"),
         }
         opener = RecordingOpener(responses)
-        with patch.object(qa, "credential", lambda provider: SECRET), \
+        # hermes_runtime([]): the generic source sees no providers -> no network.
+        with hermes_runtime([]), \
+             patch.object(qa, "credential", lambda provider: SECRET), \
              patch.object(qa, "_workspace_id", lambda: None), \
              patch.object(qa, "_fetch_usage_snapshot", return_value=None), \
              patch.object(qa, "_provider_registered", return_value=False):
@@ -361,6 +365,67 @@ def http_error(code: int) -> urllib.error.HTTPError:
     )
     error.close()
     return error
+
+
+def make_profile(name, display_name=""):
+    """ProviderProfile stand-in: only ``name``/``display_name`` are consumed."""
+    return types.SimpleNamespace(name=name, display_name=display_name)
+
+
+@contextlib.contextmanager
+def swap_modules(**modules):
+    """Temporarily replace ``sys.modules`` entries; originals are restored.
+
+    The Hermes runtime IS importable from the test venv, so every test that
+    reaches the generic usage source must swap in fakes: a real
+    ``list_providers()`` would discover the user's own provider plugins, and
+    the real ``refresh_account_usage_async`` would start network fetches. No
+    test in this file may touch the network or read the user's credentials.
+    """
+    saved = {name: sys.modules.get(name) for name in modules}
+    for name, module in modules.items():
+        sys.modules[name] = module
+    try:
+        yield
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+@contextlib.contextmanager
+def hermes_runtime(profiles, *, snapshots=None, supported=None, stale=False):
+    """Fake ``providers``/``agent.account_usage_cache`` for the generic source.
+
+    Yields the list of ``refresh_account_usage_async`` calls (one entry per
+    call, each the queued slug list), so a test asserts exactly what was asked
+    in the background — and nothing else ever runs.
+    """
+    snapshots = snapshots or {}
+    supported = (lambda slug: True) if supported is None else supported
+    refresh_calls: list = []
+
+    providers_mod = types.ModuleType("providers")
+    setattr(providers_mod, "list_providers", lambda: list(profiles))
+    agent_mod = types.ModuleType("agent")
+    cache_mod = types.ModuleType("agent.account_usage_cache")
+    setattr(cache_mod, "cached_account_usage", lambda slug: snapshots.get(slug))
+    setattr(cache_mod, "has_account_usage", lambda slug: bool(supported(slug)))
+    setattr(cache_mod, "snapshot_is_stale", lambda snapshot: bool(stale))
+    setattr(
+        cache_mod,
+        "refresh_account_usage_async",
+        lambda slugs: refresh_calls.append(list(slugs)),
+    )
+    setattr(agent_mod, "account_usage_cache", cache_mod)
+    with swap_modules(
+        providers=providers_mod,
+        agent=agent_mod,
+        **{"agent.account_usage_cache": cache_mod},
+    ):
+        yield refresh_calls
 
 
 class HookCase(unittest.TestCase):
@@ -716,6 +781,169 @@ class AntigravityAdapterTests(HookCase):
         self.assertEqual(card["error"], "no-antigravity-provider")
 
 
+class HermesReportedUsageTests(unittest.TestCase):
+    """collect_hermes_usage_cards(): cache-only, background refresh, no network.
+
+    Every test swaps in fake ``providers``/``agent.account_usage_cache`` modules
+    (see ``hermes_runtime``): the real runtime is importable from the test venv
+    and must never be reached from here.
+    """
+
+    def test_fresh_snapshot_becomes_a_card(self):
+        snapshot = make_snapshot(
+            provider="openai-codex",
+            windows=[
+                make_window("Current week", 63.4, reset_at=datetime(2026, 12, 7, tzinfo=timezone.utc)),
+                make_window("Opus week", 1.0, detail="critical", scope="model"),
+                make_window("No data", None),
+            ],
+        )
+        native = make_snapshot(windows=[make_window("Weekly", 7)])
+        profiles = [make_profile("openai-codex", "Codex"), make_profile("native-provider")]
+        with hermes_runtime(
+            profiles, snapshots={"openai-codex": snapshot, "native-provider": native}
+        ) as calls:
+            cards = qa.collect_hermes_usage_cards()
+        self.assertEqual([card["provider"] for card in cards], ["openai-codex", "native-provider"])
+        codex, bare = cards
+        self.assertEqual((codex["id"], codex["label"]), ("openai-codex", "Codex"))
+        self.assertTrue(codex["active"])
+        week, opus = codex["windows"]
+        self.assertEqual(week["label"], "Current week")
+        self.assertEqual((week["used"], week["limit"], week["remainingPct"]), (63.4, 100, 36.6))
+        self.assertEqual((week["unit"], week["resetAt"]), ("percent", "2026-12-07T00:00:00Z"))
+        self.assertNotIn("status", week)  # plain account window: no invented status
+        self.assertEqual((opus["used"], opus["remainingPct"]), (1.0, 99.0))  # never ×100 (#145660)
+        self.assertEqual(opus["status"], "critical")
+        self.assertEqual((bare["label"], bare["windows"][0]["used"]), ("native-provider", 7))
+        self.assertEqual(calls, [])  # everything fresh: nothing asked in the background
+
+    def test_partially_fresh_mixes_cards_and_one_refresh_queue(self):
+        profiles = [make_profile("openai-codex", "Codex"), make_profile("antigravity", "Antigravity")]
+        snapshots = {"openai-codex": make_snapshot(windows=[make_window("Current week", 25)])}
+        with hermes_runtime(profiles, snapshots=snapshots) as calls:
+            cards = qa.collect_hermes_usage_cards()
+        self.assertEqual([card["provider"] for card in cards], ["openai-codex"])
+        self.assertEqual(calls, [["antigravity"]])  # missing snapshot: queued, never probed
+
+    def test_missing_or_stale_snapshots_only_queue_a_background_refresh(self):
+        profiles = [make_profile("openai-codex", "Codex"), make_profile("antigravity", "Antigravity")]
+        stale_snapshot = make_snapshot(windows=[make_window("Weekly", 40)])
+        with hermes_runtime(
+            profiles, snapshots={"antigravity": stale_snapshot}, stale=True
+        ) as calls:
+            cards = qa.collect_hermes_usage_cards()
+        self.assertEqual(cards, [])  # stale numbers are never shown as live
+        self.assertEqual(calls, [["openai-codex", "antigravity"]])  # ONE call, both slugs queued
+
+    def test_provider_without_usage_support_is_ignored(self):
+        with hermes_runtime(
+            [make_profile("deepseek", "DeepSeek")], supported=lambda slug: False
+        ) as calls:
+            cards = qa.collect_hermes_usage_cards()
+        self.assertEqual(cards, [])
+        self.assertEqual(calls, [])  # no fetcher: asking for a refresh would be pointless
+
+    def test_snapshot_with_only_details_maps_the_credit_pot(self):
+        slug = "claude-subscription-directsdk-experimental"
+        snapshot = make_snapshot(
+            provider=slug, windows=[], details=["Extra usage: 181.00 / 20000.00 USD"]
+        )
+        with hermes_runtime(
+            [make_profile(slug, "Claude DirectSDK")], snapshots={slug: snapshot}
+        ) as calls:
+            cards = qa.collect_hermes_usage_cards()
+        self.assertEqual(len(cards), 1)
+        window = cards[0]["windows"][0]
+        self.assertEqual((window["id"], window["label"], window["unit"]),
+                         ("extra_usage", "Extra usage (USD)", "usd"))
+        self.assertEqual((window["used"], window["limit"]), (1.81, 200.0))
+        self.assertEqual(calls, [])
+
+    def test_enabled_selection_gates_the_panel_providers_only(self):
+        """The gear rules its own providers; a slug the gear cannot list
+        (Codex, another plugin's directsdk) appears with a fresh reading."""
+        profiles = [
+            make_profile("deepseek", "DeepSeek"),       # managed, enabled
+            make_profile("antigravity", "Antigravity"),  # managed, NOT enabled
+            make_profile("openai-codex", "Codex"),       # unknown to the panel
+        ]
+        snapshots = {
+            profile.name: make_snapshot(windows=[make_window("Weekly", 10)])
+            for profile in profiles
+        }
+        with hermes_runtime(profiles, snapshots=snapshots) as calls:
+            cards = qa.collect_hermes_usage_cards(enabled=["deepseek"])
+        self.assertEqual([card["provider"] for card in cards], ["deepseek", "openai-codex"])
+        self.assertEqual(calls, [])
+
+    def test_collect_direct_cards_respects_enabled_for_generic_cards(self):
+        profiles = [make_profile("antigravity", "Antigravity"), make_profile("openai-codex", "Codex")]
+        snapshots = {
+            profile.name: make_snapshot(windows=[make_window("Weekly", 10)])
+            for profile in profiles
+        }
+        with hermes_runtime(profiles, snapshots=snapshots), \
+             patch.object(qa, "ADAPTERS", ()):
+            cards, _notes = qa.collect_direct_cards(enabled=["deepseek"])
+        self.assertEqual([card["provider"] for card in cards], ["openai-codex"])
+
+    def test_specific_adapters_win_the_dedupe(self):
+        def anthropic_adapter(token, opener=None, **kwargs):
+            return qa._card(
+                "anthropic",
+                "Claude (Anthropic)",
+                [qa._window("session", "Current session",
+                            used=40, limit=100, remaining_pct=60, unit="percent")],
+                active=True,
+                plan="adapter-path",
+            )
+
+        profiles = [make_profile("anthropic", "Claude (Anthropic)"),
+                    make_profile("openai-codex", "Codex")]
+        snapshots = {
+            "anthropic": make_snapshot(windows=[make_window("Current session", 99)]),
+            "openai-codex": make_snapshot(windows=[make_window("Current week", 12)]),
+        }
+        with hermes_runtime(profiles, snapshots=snapshots), \
+             patch.object(qa, "ADAPTERS", (("anthropic", "Claude (Anthropic)", anthropic_adapter),)):
+            cards, notes = qa.collect_direct_cards()
+        self.assertEqual([card["provider"] for card in cards], ["anthropic", "openai-codex"])
+        by_id = {card["provider"]: card for card in cards}
+        self.assertEqual(by_id["anthropic"]["plan"], "adapter-path")  # the adapter's card survived
+        self.assertEqual(by_id["anthropic"]["windows"][0]["used"], 40)  # NOT the snapshot's 99
+        self.assertEqual(by_id["openai-codex"]["windows"][0]["used"], 12)
+        self.assertTrue(any("Direct provider quota: Claude (Anthropic), Codex" in note for note in notes))
+
+    def test_runtime_import_failure_degrades_to_no_cards(self):
+        with swap_modules(providers=types.ModuleType("providers")):  # no list_providers
+            self.assertEqual(qa.collect_hermes_usage_cards(), [])
+
+        def deepseek_adapter(token, opener=None, **kwargs):
+            return qa._card(
+                "deepseek", "DeepSeek",
+                [qa._window("usd", "USD balance", remaining=3, unit="USD")], active=True,
+            )
+
+        # The rest of the snapshot does not depend on this source.
+        with swap_modules(providers=types.ModuleType("providers")), \
+             patch.object(qa, "ADAPTERS", (("deepseek", "DeepSeek", deepseek_adapter),)), \
+             patch.object(qa, "credential", lambda provider: SECRET):
+            cards, notes = qa.collect_direct_cards()
+        self.assertEqual([card["provider"] for card in cards], ["deepseek"])
+        self.assertTrue(any("Direct provider quota: DeepSeek" in note for note in notes))
+
+    def test_runtime_exception_never_breaks_the_batch(self):
+        providers_mod = types.ModuleType("providers")
+
+        def broken_registry():
+            raise RuntimeError("provider registry exploded")
+
+        setattr(providers_mod, "list_providers", broken_registry)
+        with swap_modules(providers=providers_mod):
+            self.assertEqual(qa.collect_hermes_usage_cards(), [])
+
+
 class HookMemoTests(HookCase):
     def test_two_calls_invoke_the_hook_once(self):
         snapshot = make_snapshot(windows=[make_window("Weekly", 10.0)])
@@ -861,7 +1089,9 @@ class ProviderStatusTests(unittest.TestCase):
 
 class CollectHookTests(HookCase):
     def test_hook_providers_run_without_a_credential(self):
-        with patch.object(qa, "credential", lambda provider: None), \
+        # hermes_runtime([]): the generic source sees no providers -> no network.
+        with hermes_runtime([]), \
+             patch.object(qa, "credential", lambda provider: None), \
              patch.object(qa, "_secret", lambda *_: None), \
              patch.object(qa, "_fetch_usage_snapshot", return_value=None) as hook, \
              patch.object(qa, "_provider_registered", return_value=False):
@@ -878,7 +1108,9 @@ class CollectHookTests(HookCase):
         self.assertEqual(hook.call_count, 2)  # anthropic + claude; antigravity never registers
 
     def test_enabled_selection_still_gates_hooks(self):
-        with patch.object(qa, "credential", lambda provider: None), \
+        # hermes_runtime([]): the generic source sees no providers -> no network.
+        with hermes_runtime([]), \
+             patch.object(qa, "credential", lambda provider: None), \
              patch.object(qa, "_fetch_usage_snapshot", side_effect=AssertionError("no probe expected")) as hook, \
              patch.object(qa, "_provider_registered", side_effect=AssertionError("no probe expected")) as registered:
             cards, _notes = qa.collect_direct_cards(enabled=["deepseek"])
@@ -899,7 +1131,9 @@ class CollectBudgetTests(HookCase):
 
         adapters = (("antigravity", "Antigravity", slow),)
         started = time.monotonic()
-        with patch.object(qa, "ADAPTERS", adapters), \
+        # hermes_runtime([]): the generic source sees no providers -> no network.
+        with hermes_runtime([]), \
+             patch.object(qa, "ADAPTERS", adapters), \
              patch.object(qa, "credential", lambda provider: None), \
              patch.object(qa, "COLLECT_BUDGET_S", 0.2):
             cards, notes = qa.collect_direct_cards()

@@ -16,6 +16,13 @@ need a credential. The subscription providers marked ``hook: True`` in
 Hermes' in-process account-usage hooks even without a declared credential and
 answer with an explicit reason card when they cannot produce numbers, so the
 panel can always say WHY a service is missing instead of staying silent.
+
+On top of those adapters, ``collect_hermes_usage_cards`` adds every provider
+Hermes itself already reports usage for (the ``model.options`` usage cache,
+``agent.account_usage_cache``): Codex, other plugins' directsdk logins and
+native subscription providers appear automatically. That source is cache-only
+(never a network wait) and asks for a background refresh instead, so a poll
+never blocks and the reading shows up once Hermes has fetched it.
 """
 
 from __future__ import annotations
@@ -1156,6 +1163,90 @@ def fetch_antigravity_card(token: Optional[str] = None, opener: Optional[Opener]
     return _memoized_hook_card(ANTIGRAVITY_PROVIDER, lambda: _antigravity_card())
 
 
+# --- 5) Hermes-reported providers (generic, cache-only) ----------------------
+
+
+def _hermes_slug_enabled(slug: str, wanted: Optional[Any]) -> bool:
+    """Does the panel's enabled selection allow *slug*?
+
+    A slug the panel manages (``PROVIDER_IDS``, the gear's list) must be in the
+    selection: a provider the user unchecked is never resurrected by this
+    source. A slug the panel has never heard of — Codex, another plugin's
+    directsdk, a native provider — cannot be unchecked anywhere, so it is shown
+    whenever Hermes has a fresh reading, the same rule the Conduit app applies
+    to ``model.options``.
+    """
+    if wanted is None:
+        return True
+    if slug not in PROVIDER_IDS:
+        return True
+    return slug in wanted
+
+
+def collect_hermes_usage_cards(enabled: Optional[Any] = None) -> List[Dict[str, Any]]:
+    """Cards for every provider Hermes itself already reports usage for.
+
+    This is the generic twin of the adapters above: instead of knowing each
+    provider, it reads what Hermes already publishes to ``model.options``
+    (``hermes_cli.inventory``'s ``usage.windows``) straight from
+    ``agent.account_usage_cache`` — the cache only, never the network. A
+    provider with a fresh cached snapshot gets a card; a provider whose
+    snapshot is missing or stale is NOT probed inline: its slug is queued for
+    one background ``refresh_account_usage_async`` call (fire-and-forget), so
+    this source adds no latency to a panel poll and the reading appears on a
+    later refresh once Hermes has it.
+
+    Any import or runtime failure yields an empty list: this source must never
+    break the snapshot, and an out-of-process host simply reports nothing.
+    """
+    try:
+        from providers import list_providers
+
+        from agent.account_usage_cache import (
+            cached_account_usage,
+            has_account_usage,
+            refresh_account_usage_async,
+            snapshot_is_stale,
+        )
+    except Exception:  # runtime absent (isolated tests, out-of-process imports)
+        return []
+
+    wanted = None if enabled is None else {str(item) for item in enabled}
+    cards: List[Dict[str, Any]] = []
+    refresh_queue: List[str] = []
+    try:
+        with _quiet_runtime():
+            for profile in list_providers():
+                slug = str(getattr(profile, "name", "") or "").strip()
+                if not slug or not _hermes_slug_enabled(slug, wanted):
+                    continue
+                if not has_account_usage(slug):
+                    continue  # no builtin fetcher and no profile hook: nothing to read
+                snapshot = cached_account_usage(slug)
+                if snapshot is None or snapshot_is_stale(snapshot):
+                    # Never block on the network: ask for a background refresh.
+                    refresh_queue.append(slug)
+                    continue
+                windows = _snapshot_windows(snapshot)
+                if not windows and getattr(snapshot, "details", None):
+                    # Enterprise plans report only a credit pot, which the hook
+                    # carries as a detail line (today only Claude does this).
+                    windows = _extra_usage_windows(snapshot.details)
+                if not windows:
+                    refresh_queue.append(slug)
+                    continue
+                label = str(getattr(profile, "display_name", "") or "").strip() or slug
+                cards.append(_card(slug, label, windows, active=True))
+    except Exception:  # the snapshot must never depend on this source's luck
+        return []
+    if refresh_queue:
+        try:
+            refresh_account_usage_async(refresh_queue)  # one call, fire-and-forget
+        except Exception:
+            pass
+    return cards
+
+
 # --- registry + concurrent collection ----------------------------------------
 
 ADAPTERS: Tuple[Tuple[str, str, Callable[..., Dict[str, Any]]], ...] = (
@@ -1266,6 +1357,13 @@ def collect_direct_cards(
     so every credential must be resolved BEFORE the executor starts. The whole
     batch is bounded by ``COLLECT_BUDGET_S``; hook results are memoised per
     slug for ``HOOK_MEMO_TTL_S``.
+
+    Afterwards the Hermes-reported source runs OUTSIDE that executor (it needs
+    no credentials and reads only the in-process usage cache), and its cards are
+    merged with a de-dupe on ``provider``: the specific adapters above win — so
+    Claude DirectSDK's ``extra_usage`` handling and every reason card stay
+    intact — and the generic source contributes the providers no adapter knows
+    (Codex, other plugins' directsdk, native providers).
     """
     wanted = None if enabled is None else {str(item) for item in enabled}
     try:
@@ -1274,6 +1372,17 @@ def collect_direct_cards(
         return [], ["credential resolution: %s" % type(exc).__name__]
 
     cards, notes = _run_jobs(jobs, opener)
+
+    # Cache-only, so it cannot add latency; it swallows its own failures, and
+    # the belt-and-braces guard keeps a broken runtime from breaking the batch.
+    try:
+        reported = collect_hermes_usage_cards(enabled=wanted)
+    except Exception:  # pragma: no cover - defensive
+        reported = []
+    if reported:
+        seen = {str(card.get("provider")) for card in cards}
+        cards.extend(card for card in reported if str(card.get("provider")) not in seen)
+
     if cards:
         labels = ", ".join(str(card.get("label")) for card in cards)
         notes.insert(0, "Direct provider quota: %s." % labels)
