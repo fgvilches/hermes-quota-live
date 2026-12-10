@@ -11,7 +11,7 @@ maintainer: "Felipe González"
 tier: community
 category: desktop
 requires_hermes: ">=0.23.0"
-version: "0.3.0"
+version: "0.3.1"
 docs_url: ""
 image: https://raw.githubusercontent.com/fgvilches/hermes-quota-live/e6783b4c8d1080809043c7f5802c6ab81767968c/docs/screenshots/panel-cuota.png
 screenshots:
