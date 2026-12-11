@@ -2,7 +2,7 @@
   "name": "hermes-quota-live",
   "label": "Hermes Quota Live",
   "description": "Real provider quota (DeepSeek, Xiaomi MiMo, OpenCode Go, OpenRouter, GitHub Copilot, Z.ai, Claude, Claude DirectSDK, Gemini, Antigravity) inside Hermes Desktop, showing only the services you have.",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "tab": { "path": "/hermes-quota-live", "position": "end", "hidden": true },
   "slots": [],
   "api": "plugin_api.py"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-11
 
 - **Xiaomi MiMo**: tarjeta del Token Plan (`GET /v1/platform/token_plan` en
   `token-plan-cn` / `token-plan-sgp`) a partir de la clave `tp-` de `XIAOMI_API_KEY`;
