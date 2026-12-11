@@ -21,6 +21,7 @@ read, forwarded or logged, and no value is fabricated.
 
 from __future__ import annotations
 
+import re
 import json
 import os
 import sqlite3
@@ -220,12 +221,32 @@ def prefs_path() -> Path:
     return hermes_home() / PREFS_FILENAME
 
 
-def _clean_ids(values: Any) -> List[str]:
-    """Keep only known provider ids; anything else is dropped, never trusted."""
-    known = {provider_id for provider_id, _ in known_providers()}
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def reported_provider_ids() -> List[str]:
+    """Slugs of the Hermes-reported providers the gear lists (no adapter here)."""
+    try:
+        return [slug for slug, _ in adapters_module().reported_providers()]
+    except Exception:
+        return []
+
+
+def _clean_ids(values: Any, *, stored: bool = False) -> List[str]:
+    """Keep only provider ids we can stand behind; anything else is dropped.
+
+    On save an id must be a provider this build knows or one Hermes currently
+    reports usage for. On load (``stored``) any well-formed slug is kept, so
+    unchecking a Hermes-reported provider survives a poll where its plugin
+    happens not to be loaded.
+    """
+    known = {provider_id for provider_id, _ in known_providers()} | set(reported_provider_ids())
     if not isinstance(values, list):
         return []
-    return sorted({value for value in values if isinstance(value, str) and value in known})[:MAX_PREFS_IDS]
+    return sorted({
+        value for value in values
+        if isinstance(value, str) and (value in known or (stored and _SLUG_RE.match(value)))
+    })[:MAX_PREFS_IDS]
 
 
 def load_prefs() -> Dict[str, List[str]]:
@@ -236,8 +257,8 @@ def load_prefs() -> Dict[str, List[str]]:
     except (OSError, ValueError):
         return data
     if isinstance(raw, dict):
-        data["hidden"] = _clean_ids(raw.get("hidden"))
-        data["shown"] = [pid for pid in _clean_ids(raw.get("shown")) if pid not in data["hidden"]]
+        data["hidden"] = _clean_ids(raw.get("hidden"), stored=True)
+        data["shown"] = [pid for pid in _clean_ids(raw.get("shown"), stored=True) if pid not in data["hidden"]]
     return data
 
 
@@ -257,14 +278,14 @@ def save_prefs(payload: Mapping[str, Any]) -> Dict[str, List[str]]:
     return data
 
 
-def load_direct_quota(enabled_ids: List[str]) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
+def load_direct_quota(enabled_ids: List[str], hidden_ids: Optional[List[str]] = None) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]]]:
     """Cards, notes and per-provider credential state, all in one secret scope.
 
     Must run inside :func:`call_with_profile_secrets`: both the fetches and the
     credential presence checks read the profile's secret mapping.
     """
     module = adapters_module()
-    cards, notes = module.collect_direct_cards(enabled=enabled_ids)
+    cards, notes = module.collect_direct_cards(enabled=enabled_ids, hidden=hidden_ids or [])
     return cards, notes, module.provider_status()
 
 
@@ -745,7 +766,7 @@ def build_snapshot(
     elif opener is None:  # production: use the credentials Hermes already stores
         try:
             direct_cards, direct_notes, status_rows = call_with_profile_secrets(
-                lambda: load_direct_quota(enabled_ids)
+                lambda: load_direct_quota(enabled_ids, sorted(hidden))
             )
         except Exception as exc:
             direct_cards, direct_notes = [], ["Direct quota: %s" % type(exc).__name__]

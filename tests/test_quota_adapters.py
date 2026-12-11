@@ -234,7 +234,8 @@ class DirectAdapterTests(unittest.TestCase):
         with patch.object(qa, "_secret", side_effect=lambda n: SECRET if n == "DEEPSEEK_API_KEY" else None), \
              patch.object(qa, "_anthropic_pool_has_credential", return_value=False), \
              patch.object(qa, "_provider_registered", return_value=False), \
-             patch.object(qa, "_claude_cli_available", return_value=False):
+             patch.object(qa, "_claude_cli_available", return_value=False), \
+             patch.object(qa, "reported_providers", return_value=[]):
             rows = qa.provider_status()
         self.assertEqual([row["id"] for row in rows], list(qa.PROVIDER_IDS))
         deepseek = next(row for row in rows if row["id"] == "deepseek")
@@ -877,6 +878,26 @@ class HermesReportedUsageTests(unittest.TestCase):
         self.assertEqual([card["provider"] for card in cards], ["deepseek", "openai-codex"])
         self.assertEqual(calls, [])
 
+    def test_hidden_reported_provider_is_never_shown_or_refreshed(self):
+        profiles = [make_profile("antigravity-subscription-directsdk", "Antigravity Subscription DirectSDK"),
+                    make_profile("openai-codex", "Codex")]
+        snapshots = {"openai-codex": make_snapshot(windows=[make_window("Weekly", 10)])}
+        with hermes_runtime(profiles, snapshots=snapshots) as calls:
+            cards = qa.collect_hermes_usage_cards(
+                enabled=["deepseek"], hidden=["antigravity-subscription-directsdk"])
+        self.assertEqual([card["provider"] for card in cards], ["openai-codex"])
+        self.assertEqual(calls, [])  # the hidden slug is not even queued for a refresh
+
+    def test_reported_providers_are_listed_for_the_gear(self):
+        profiles = [make_profile("deepseek", "DeepSeek"),  # has an adapter: not repeated
+                    make_profile("antigravity-subscription-directsdk", "Antigravity Subscription DirectSDK")]
+        with hermes_runtime(profiles):
+            listed = qa.reported_providers()
+            rows = {row["id"]: row for row in qa.provider_status()}
+        self.assertEqual(listed, [("antigravity-subscription-directsdk", "Antigravity Subscription DirectSDK")])
+        self.assertEqual(rows["antigravity-subscription-directsdk"]["source"], "hermes")
+        self.assertTrue(rows["antigravity-subscription-directsdk"]["hasCredential"])
+
     def test_collect_direct_cards_respects_enabled_for_generic_cards(self):
         profiles = [make_profile("antigravity", "Antigravity"), make_profile("openai-codex", "Codex")]
         snapshots = {
@@ -1003,7 +1024,8 @@ class ProviderStatusTests(unittest.TestCase):
         )
 
     def test_rows_cover_every_provider_with_stable_reasons(self):
-        rows = qa.provider_status()
+        with patch.object(qa, "reported_providers", return_value=[]):  # host runtime may list real ones
+            rows = qa.provider_status()
         self.assertEqual([row["id"] for row in rows], list(qa.PROVIDER_IDS))
         self.assertTrue(all(row["hasCredential"] is False for row in rows))
         self.assertEqual(self._row("anthropic", rows)["reason"], "no-credentials")

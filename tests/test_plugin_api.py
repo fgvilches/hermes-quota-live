@@ -22,8 +22,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
+try:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+except ImportError:  # plain system python: skip instead of erroring at import
+    raise unittest.SkipTest(
+        "fastapi is not installed; run scripts/verify.sh or set HERMES_PYTHON to Hermes' python"
+    )
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 API_FILE = PLUGIN_DIR / "dashboard" / "plugin_api.py"
@@ -535,7 +540,7 @@ class ProviderSelectionTests(unittest.TestCase):
     def test_hidden_provider_is_never_probed(self):
         seen = {}
 
-        def loader(enabled):
+        def loader(enabled, hidden=None):
             seen["enabled"] = list(enabled)
             return [], [], self._status()
 
@@ -590,6 +595,15 @@ class ProviderSelectionTests(unittest.TestCase):
         again = self.client.get(PREFIX + "/providers").json()
         self.assertEqual(again["hidden"], ["zai"])
         self.assertTrue(any(row["id"] == "zai" and row["enabled"] is False for row in again["providers"]))
+
+    def test_reported_provider_can_be_hidden(self):
+        slug = "antigravity-subscription-directsdk"
+        with patch.object(api, "reported_provider_ids", lambda: [slug]):
+            body = self.client.post(PREFIX + "/prefs", json={"hidden": [slug, "evil"]}).json()
+            self.assertEqual(body["hidden"], [slug])
+        # Kept on load even while its plugin is not loaded.
+        with patch.object(api, "reported_provider_ids", lambda: []):
+            self.assertEqual(api.load_prefs()["hidden"], [slug])
 
     def test_corrupt_prefs_file_falls_back_to_defaults(self):
         (self.home / api.PREFS_FILENAME).write_text("not json", encoding="utf-8")

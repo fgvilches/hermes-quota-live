@@ -137,8 +137,16 @@ function ProviderMark({ provider }) {
     .join('') || '?'
   return jsx('span', {
     'aria-hidden': true,
-    className: 'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[0.625rem] font-semibold',
-    style: { background: 'var(--ui-stroke-secondary)', color: 'var(--ui-text-primary)' },
+    // Inline sizing: the plugin is loaded uncompiled, so utility classes the host
+    // never generated (h-6, w-6, rounded-full) would not apply.
+    className: 'shrink-0 font-semibold',
+    style: {
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      width: 24, height: 24, minWidth: 24, flex: '0 0 24px', borderRadius: '50%',
+      fontSize: initials.length > 1 ? '0.5625rem' : '0.625rem', lineHeight: 1,
+      letterSpacing: initials.length > 1 ? '-0.02em' : 0, overflow: 'hidden',
+      background: 'var(--ui-stroke-secondary)', color: 'var(--ui-text-primary)'
+    },
     children: initials
   })
 }
@@ -192,9 +200,73 @@ function RangePicker({ value, onChange }) {
   })
 }
 
+
+// -- status bar pin -----------------------------------------------------------
+// Which window the status chip shows. Stored per renderer in localStorage and
+// shared between the pane and the chip through the query cache. null = auto
+// (the highest used percentage across every card).
+
+const PIN_KEY = `${ID}:chip-pin`
+
+function readPin() {
+  try { return globalThis.localStorage?.getItem(PIN_KEY) || null } catch { return null }
+}
+
+function writePin(value) {
+  try {
+    if (value) globalThis.localStorage?.setItem(PIN_KEY, value)
+    else globalThis.localStorage?.removeItem(PIN_KEY)
+  } catch { /* storage unavailable: the choice lasts for this session only */ }
+}
+
+function windowKey(card, window) {
+  return `${card.id || card.provider || 'card'}::${window.id || window.label || 'window'}`
+}
+
+function usePin() {
+  const client = useQueryClient()
+  const q = useQuery({ queryKey: [ID, 'chip-pin'], queryFn: () => readPin(), staleTime: Infinity, initialData: readPin })
+  const setPin = value => {
+    writePin(value)
+    client.setQueryData([ID, 'chip-pin'], value || null)
+  }
+  return [q.data || null, setPin]
+}
+
+function pinnable(cards) {
+  const out = []
+  for (const card of cards) {
+    for (const window of Array.isArray(card.windows) ? card.windows : []) {
+      if (isBalanceWindow(window) || pctUsed(window) === null) continue
+      out.push({ key: windowKey(card, window), card, window, label: `${card.label || card.provider || 'Provider'} · ${window.label || 'Window'}` })
+    }
+  }
+  return out
+}
+
+function PinPicker({ cards, pin, onPin }) {
+  const options = pinnable(cards)
+  const missing = pin && !options.some(o => o.key === pin)
+  return jsxs('div', { className: 'flex items-center justify-between gap-2', children: [
+    jsx('span', { className: 'shrink-0 whitespace-nowrap text-[0.625rem] uppercase tracking-wide', style: { color: 'var(--ui-text-tertiary)' }, children: 'Status bar' }),
+    jsxs('select', {
+      value: pin || '',
+      title: 'Which quota window the status bar chip shows',
+      onChange: e => onPin(e.target.value || null),
+      className: 'min-w-0 max-w-[70%] truncate rounded px-1.5 py-0.5 text-[0.625rem]',
+      style: { background: 'var(--ui-stroke-secondary)', color: 'var(--ui-text-primary)', border: 'none' },
+      children: [
+        jsx('option', { value: '', children: 'Highest usage (auto)' }),
+        missing ? jsx('option', { value: pin, children: 'Pinned window (not reporting)' }) : null,
+        ...options.map(o => jsx('option', { key: o.key, value: o.key, children: o.label }))
+      ]
+    })
+  ] })
+}
+
 // -- pestaña: Cuota ----------------------------------------------------------
 
-function WindowRow({ window, now, mode }) {
+function WindowRow({ window, now, mode, pinned, onPin }) {
   if (isBalanceWindow(window)) {
     return jsxs('div', {
       className: 'mt-2.5',
@@ -231,7 +303,18 @@ function WindowRow({ window, now, mode }) {
       jsxs('div', {
         className: 'mb-1 flex items-baseline justify-between gap-2 text-[0.6875rem]',
         children: [
-          jsx('span', { className: 'truncate', style: { color: 'var(--ui-text-secondary)' }, children: window.label || 'Window' }),
+          jsxs('span', { className: 'flex min-w-0 items-center gap-1', children: [
+            jsx('span', { className: 'truncate', style: { color: 'var(--ui-text-secondary)' }, children: window.label || 'Window' }),
+            onPin && p !== null ? jsx('button', {
+              type: 'button',
+              title: pinned ? 'Shown in the status bar · click to go back to auto' : 'Show this window in the status bar',
+              'aria-pressed': pinned,
+              onClick: onPin,
+              className: cn('shrink-0 rounded px-1 text-[0.5625rem] transition-opacity', pinned ? '' : 'opacity-40 hover:opacity-100'),
+              style: pinned ? { background: 'var(--ui-accent)', color: 'var(--ui-text-primary)' } : { color: 'var(--ui-text-tertiary)' },
+              children: pinned ? 'in bar' : 'pin'
+            }) : null
+          ] }),
           jsx('span', {
             className: 'shrink-0 font-semibold tabular-nums',
             title: mode === 'used' ? 'Used percentage' : 'Free percentage',
@@ -256,7 +339,7 @@ function WindowRow({ window, now, mode }) {
   })
 }
 
-function QuotaCard({ card, now, mode }) {
+function QuotaCard({ card, now, mode, pin, onPin }) {
   return jsxs('div', {
     className: 'rounded-lg border p-3',
     style: { borderColor: 'var(--ui-stroke-secondary)' },
@@ -272,7 +355,14 @@ function QuotaCard({ card, now, mode }) {
           ] })
         ] })
       ] }),
-      (card.windows || []).map(w => jsx(WindowRow, { key: w.id || w.label || 'window', window: w, now, mode })),
+      (card.windows || []).map(w => {
+        const key = windowKey(card, w)
+        return jsx(WindowRow, {
+          key: w.id || w.label || 'window', window: w, now, mode,
+          pinned: pin === key,
+          onPin: onPin ? () => onPin(pin === key ? null : key) : undefined
+        })
+      }),
       !card.windows || card.windows.length === 0
         ? jsx('div', { className: 'mt-2 text-[0.625rem]', style: { color: 'var(--ui-text-tertiary)' }, children: 'No windows reported.' })
         : null,
@@ -287,10 +377,11 @@ function QuotaCard({ card, now, mode }) {
 
 function QuotaTab({ data, now, mode, onMode }) {
   const cards = Array.isArray(data.quota?.cards) ? data.quota.cards : []
+  const [pin, setPin] = usePin()
 
   return jsxs('div', { className: 'flex flex-col gap-3', children: [
     jsxs('div', { className: 'flex items-center justify-between gap-2', children: [
-      jsx('span', { className: 'text-[0.625rem] uppercase tracking-wide', style: { color: 'var(--ui-text-tertiary)' }, children: 'Porcentaje' }),
+      jsx('span', { className: 'text-[0.625rem] uppercase tracking-wide', style: { color: 'var(--ui-text-tertiary)' }, children: 'Percentage' }),
       jsxs('div', { className: 'inline-flex rounded-md p-0.5', style: { background: 'var(--ui-stroke-secondary)' }, children: [
         jsx('button', {
           type: 'button',
@@ -298,7 +389,7 @@ function QuotaTab({ data, now, mode, onMode }) {
           onClick: () => onMode('used'),
           className: cn('rounded px-2 py-0.5 text-[0.625rem] transition-colors', mode === 'used' ? 'font-semibold' : ''),
           style: mode === 'used' ? { background: 'var(--ui-accent)', color: 'var(--ui-text-primary)' } : { color: 'var(--ui-text-tertiary)' },
-          children: 'Usado'
+          children: 'Used'
         }),
         jsx('button', {
           type: 'button',
@@ -312,7 +403,9 @@ function QuotaTab({ data, now, mode, onMode }) {
     ] }),
     cards.length === 0
       ? jsx(Empty, { children: 'No quota cards. Add a provider key in Hermes, or open the gear to pick the services you have.' })
-      : cards.map(card => jsx(QuotaCard, { key: card.id || card.provider || 'card', card, now, mode }))
+      : null,
+    cards.length ? jsx(PinPicker, { cards, pin, onPin: setPin }) : null,
+    ...cards.map(card => jsx(QuotaCard, { key: card.id || card.provider || 'card', card, now, mode, pin, onPin: setPin }))
   ] })
 }
 
@@ -742,6 +835,43 @@ function QuotaPane({ ctx }) {
   ] })
 }
 
+// -- pane toggle --------------------------------------------------------------
+// The SDK can reveal a pane and report whether it is visible, but has no call to
+// hide one. The pane is registered hideOnly (so the host never offers "Close",
+// which for a single-pane plugin turns the whole plugin off), and the chip hides
+// it by pressing the zone's own Minimize control, the same button the user would
+// click, so the host's layout logic runs as usual.
+
+const PANE_ID = `${ID}:pane`
+
+function paneIsVisible() {
+  try {
+    const store = typeof host.paneVisibility === 'function' ? host.paneVisibility(PANE_ID) : null
+    if (store && typeof store.get === 'function') return !!store.get()
+  } catch { /* older host: fall through to the DOM */ }
+  const tab = document.querySelector(`[data-pane-tab-id="${PANE_ID}"]`)
+  return !!(tab && tab.offsetParent !== null)
+}
+
+function hidePane() {
+  const tab = document.querySelector(`[data-pane-tab-id="${PANE_ID}"]`)
+  // Walk up from the tab to the zone that owns the strip and find its Minimize.
+  for (let el = tab?.parentElement, depth = 0; el && depth < 6; el = el.parentElement, depth++) {
+    const minimize = [...el.querySelectorAll('button,[role="button"]')]
+      .find(b => /^(minimize|hide)$/i.test(b.getAttribute('aria-label') || ''))
+    if (minimize) {
+      minimize.click()
+      return true
+    }
+  }
+  return false
+}
+
+function togglePane() {
+  if (paneIsVisible() && hidePane()) return
+  if (typeof host.revealPane === 'function') host.revealPane(PANE_ID)
+}
+
 // -- chip de la barra de estado ----------------------------------------------
 
 function QuotaChip({ ctx }) {
@@ -755,19 +885,26 @@ function QuotaChip({ ctx }) {
   })
   const data = snap.data || EMPTY
   const cards = Array.isArray(data.quota?.cards) ? data.quota.cards : []
+  const [pin] = usePin()
+  const pinned = pin ? pinnable(cards).find(o => o.key === pin) || null : null
   const values = cards.flatMap(c => Array.isArray(c.windows) ? c.windows.map(pctUsed) : []).filter(v => v !== null)
   const top = values.length ? Math.max(...values) : null
   const balance = cards
     .flatMap(c => (Array.isArray(c.windows) ? c.windows : []).filter(isBalanceWindow))
     .find(window => num(window.remaining) > 0) || null
-  const label = top !== null
-    ? `Usage ${Math.round(top)}%`
-    : balance ? money(balance.remaining, balance.unit) : 'Usage —'
-  const tip = top === null
-    ? (balance
-        ? `${balance.label || 'Balance'}: ${money(balance.remaining, balance.unit)} · ${cards.length} provider(s). Click to open Quota & Usage.`
-        : `No quota data (source: ${data.source || '—'}). Click to open Quota & Usage.`)
-    : `Highest use: ${Math.round(top)}% · ${cards.length} provider(s). Click to open Quota & Usage.`
+  const pinnedPct = pinned ? pctUsed(pinned.window) : null
+  const label = pinnedPct !== null
+    ? `Usage ${Math.round(pinnedPct)}%`
+    : top !== null
+      ? `Usage ${Math.round(top)}%`
+      : balance ? money(balance.remaining, balance.unit) : 'Usage —'
+  const tip = pinnedPct !== null
+    ? `${pinned.label}: ${Math.round(pinnedPct)}% used (pinned). Click to open or close Quota & Usage.`
+    : top === null
+      ? (balance
+          ? `${balance.label || 'Balance'}: ${money(balance.remaining, balance.unit)} · ${cards.length} provider(s). Click to open or close Quota & Usage.`
+          : `No quota data (source: ${data.source || '—'}). Click to open or close Quota & Usage.`)
+      : `Highest use: ${Math.round(top)}% · ${cards.length} provider(s). Pick a window under Status bar in the pane. Click to open or close Quota & Usage.`
 
   return jsx(Tip, { label: tip, children: jsx('button', {
     type: 'button',
@@ -777,7 +914,7 @@ function QuotaChip({ ctx }) {
     ),
     onClick: () => {
       haptic('tap')
-      if (typeof host.revealPane === 'function') host.revealPane(`${ID}:pane`)
+      togglePane()
     },
     children: label
   }) })
@@ -791,7 +928,7 @@ export default {
       id: 'pane',
       area: 'panes',
       title: 'Quota & Usage',
-      data: { placement: 'right', width: '360px' },
+      data: { placement: 'right', width: '360px', collapsible: true, hideOnly: true },
       render: () => jsx(QuotaPane, { ctx })
     })
     ctx.register({

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- **Pick what the status chip shows**: a "Status bar" selector in the Quota tab and a `pin` toggle on
+  every percentage window choose which window the `Usage N%` chip reports (e.g. Claude current
+  session instead of the highest window). Default stays "Highest usage (auto)"; the choice is kept in
+  the renderer's localStorage and falls back to auto while the pinned window is not reporting.
+- **verify.sh finds Hermes' python**: it now picks the first interpreter that can import FastAPI
+  (`HERMES_PYTHON`, the Hermes venvs, the bundled Desktop payload, the `hermes` launcher's shebang)
+  instead of a hard-coded path, and `tests/test_plugin_api.py` skips cleanly under a plain system
+  python instead of erroring on `import fastapi`.
+- **The status chip toggles the pane**: clicking `Usage N%` opens the panel and clicking it again
+  minimizes it. The pane is now registered `hideOnly`, so the host offers Minimize instead of
+  Close (closing the only pane of a plugin turned the whole plugin off).
+- **Hermes-reported providers in the gear**: providers whose cards come from Hermes' usage cache
+  (Codex, Antigravity Subscription DirectSDK, other plugins' DirectSDK logins) are now listed in the
+  settings gear and can be unchecked; a hidden slug is neither shown nor queued for refresh, and its
+  choice survives a poll where its plugin is not loaded.
+- **Round provider initials**: the mark is a fixed 24px circle with inline sizing, so one or two
+  letters no longer stretch it into an oval.
+- **Refreshed catalog image**: `docs/screenshots/panel-cuota.png` (the existing catalog `image`) is
+  replaced in place with an updated cover (2560x1280); no new asset or catalog field. Quota tab labels in English
+  (`Percentage`, `Used`).
+
 ## 0.3.2 — 2026-12-10
 
 - **Todas las cuotas, como la app Conduit**: el panel ahora lee también lo que Hermes ya publica en
