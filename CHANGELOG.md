@@ -6,8 +6,8 @@
   (la que muestra el panel real con el chip fijado). La entrada apuntaba a `panel-cuota.png`, que ya
   no existe tras el renombrado; un enlace roto en la tienda no se ve, simplemente no aparece la imagen.
   La captura antigua quedó como `vista-usado2.png` y no se publica: es la UI de 0.3.x, en español y
-  con "Cloida" de typo. La cubierta además se re-renderizó: Xiaomi MiMo aparece en la fila de
-  proveedores y su tarjeta de Token Plan en el panel, junto a DeepSeek como balance.
+  con "Cloida" de typo. La cubierta se rehizo con una captura real del panel (no un mockup): Xiaomi MiMo
+  suma su tag en la fila de proveedores, con el mismo estilo que los demás.
 - Entrada del catálogo al día: Xiaomi MiMo en la lista de proveedores, `token-plan-{cn,sgp}.xiaomimimo.com`
   en el disclosure de red, y una nota de que necesita una clave `tp-` de Token Plan.
 
