@@ -1,7 +1,7 @@
 name: hermes-quota-live
 version: 0.3.2
 manifest_version: 2
-description: Real provider quota inside Hermes Desktop, only for the services you have
+description: Real provider quota inside Hermes Desktop, only for the services you have, with a status bar chip you can pin to any quota window
 author: Felipe González
 license: MIT
 homepage: https://github.com/fgvilches/hermes-quota-live

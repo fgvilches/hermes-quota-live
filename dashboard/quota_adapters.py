@@ -1183,7 +1183,38 @@ def _hermes_slug_enabled(slug: str, wanted: Optional[Any]) -> bool:
     return slug in wanted
 
 
-def collect_hermes_usage_cards(enabled: Optional[Any] = None) -> List[Dict[str, Any]]:
+def reported_providers() -> List[Tuple[str, str]]:
+    """(slug, label) for every provider Hermes can report usage for that the
+    panel has no adapter of its own for (Codex, other plugins' directsdk logins,
+    native providers). Local and cheap: only the provider registry and
+    ``has_account_usage`` are read, never a snapshot or the network. These rows
+    let the settings gear list, and switch off, the Hermes-reported cards.
+    """
+    try:
+        from providers import list_providers
+
+        from agent.account_usage_cache import has_account_usage
+    except Exception:
+        return []
+    out: List[Tuple[str, str]] = []
+    seen = set(PROVIDER_IDS)
+    try:
+        with _quiet_runtime():
+            for profile in list_providers():
+                slug = str(getattr(profile, "name", "") or "").strip()
+                if not slug or slug in seen or not has_account_usage(slug):
+                    continue
+                seen.add(slug)
+                label = str(getattr(profile, "display_name", "") or "").strip() or slug
+                out.append((slug, label))
+    except Exception:
+        return []
+    return out
+
+
+def collect_hermes_usage_cards(
+    enabled: Optional[Any] = None, hidden: Optional[Any] = None
+) -> List[Dict[str, Any]]:
     """Cards for every provider Hermes itself already reports usage for.
 
     This is the generic twin of the adapters above: instead of knowing each
@@ -1212,14 +1243,15 @@ def collect_hermes_usage_cards(enabled: Optional[Any] = None) -> List[Dict[str, 
         return []
 
     wanted = None if enabled is None else {str(item) for item in enabled}
+    unwanted = {str(item) for item in hidden or ()}
     cards: List[Dict[str, Any]] = []
     refresh_queue: List[str] = []
     try:
         with _quiet_runtime():
             for profile in list_providers():
                 slug = str(getattr(profile, "name", "") or "").strip()
-                if not slug or not _hermes_slug_enabled(slug, wanted):
-                    continue
+                if not slug or slug in unwanted or not _hermes_slug_enabled(slug, wanted):
+                    continue  # unchecked in the gear: never shown, never refreshed
                 if not has_account_usage(slug):
                     continue  # no builtin fetcher and no profile hook: nothing to read
                 snapshot = cached_account_usage(slug)
@@ -1348,7 +1380,7 @@ def _prepare_jobs(wanted: Optional[Any]) -> List[Tuple[str, str, Callable[..., D
 
 
 def collect_direct_cards(
-    opener: Optional[Opener] = None, enabled: Optional[Any] = None
+    opener: Optional[Opener] = None, enabled: Optional[Any] = None, hidden: Optional[Any] = None
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Resolve secrets in this context, then fetch providers concurrently.
 
@@ -1376,7 +1408,7 @@ def collect_direct_cards(
     # Cache-only, so it cannot add latency; it swallows its own failures, and
     # the belt-and-braces guard keeps a broken runtime from breaking the batch.
     try:
-        reported = collect_hermes_usage_cards(enabled=wanted)
+        reported = collect_hermes_usage_cards(enabled=wanted, hidden=hidden)
     except Exception:  # pragma: no cover - defensive
         reported = []
     if reported:
@@ -1453,4 +1485,8 @@ def provider_status() -> List[Dict[str, Any]]:
         if reason:
             row["reason"] = str(reason)
         rows.append(row)
+    # Providers whose cards come from Hermes' own usage cache: no key of ours,
+    # but they must be listed so the gear can switch them off.
+    for slug, label in reported_providers():
+        rows.append({"id": slug, "label": label, "env": [], "hasCredential": True, "source": "hermes"})
     return rows

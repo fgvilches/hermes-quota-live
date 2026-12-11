@@ -3,6 +3,17 @@
 A **real quota** panel inside the Hermes desktop app, fed by the official APIs of the
 providers Hermes already uses.
 
+### New in this release
+
+- **Pin the status bar chip**: the `Usage N%` chip can follow any window you choose (e.g.
+  Claude's current session) from the **Status bar** selector or the `pin` toggle next to each
+  window. "Highest usage (auto)" stays the default. Clicking the chip opens the panel and
+  clicking it again minimizes it.
+- **Every card can be switched off**: providers Hermes reports usage for (Codex, other plugins'
+  DirectSDK logins such as Antigravity Subscription DirectSDK) are now listed in the gear, so
+  unchecking them hides their card and stops their refresh.
+- Provider initials render as a fixed circle, and `scripts/verify.sh` finds Hermes' own python.
+
 ![Used-view detail](docs/screenshots/vista-usado.png)
 
 ## What it shows
