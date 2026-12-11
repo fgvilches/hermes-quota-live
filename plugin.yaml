@@ -1,5 +1,5 @@
 name: hermes-quota-live
-version: 0.4.0
+version: 0.4.1
 manifest_version: 2
 description: Real provider quota inside Hermes Desktop, only for the services you have, with a status bar chip you can pin to any quota window
 author: Felipe González

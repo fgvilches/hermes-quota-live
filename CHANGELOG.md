@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1 — 2026-12-11
+
+- **Cubierta del catálogo arreglada**: la captura de la tienda es `docs/screenshots/vista-usado.png`
+  (la que muestra el panel real con el chip fijado). La entrada apuntaba a `panel-cuota.png`, que ya
+  no existe tras el renombrado; un enlace roto en la tienda no se ve, simplemente no aparece la imagen.
+  La captura antigua quedó como `vista-usado2.png` y no se publica: es la UI de 0.3.x, en español y
+  con "Cloida" de typo.
+- Entrada del catálogo al día: Xiaomi MiMo en la lista de proveedores, `token-plan-{cn,sgp}.xiaomimimo.com`
+  en el disclosure de red, y una nota de que necesita una clave `tp-` de Token Plan.
+
 ## 0.4.0 — 2026-12-11
 
 - **Xiaomi MiMo**: tarjeta del Token Plan (`GET /v1/platform/token_plan` en
@@ -25,7 +35,7 @@
   choice survives a poll where its plugin is not loaded.
 - **Round provider initials**: the mark is a fixed 24px circle with inline sizing, so one or two
   letters no longer stretch it into an oval.
-- **Refreshed catalog image**: `docs/screenshots/panel-cuota.png` (the existing catalog `image`) is
+- **Refreshed catalog image**: `docs/screenshots/vista-usado.png` (the existing catalog `image`) is
   replaced in place with an updated cover (2560x1280); no new asset or catalog field. Quota tab labels in English
   (`Percentage`, `Used`).
 
