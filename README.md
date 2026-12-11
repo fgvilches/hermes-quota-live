@@ -14,7 +14,7 @@ providers Hermes already uses.
   unchecking them hides their card and stops their refresh.
 - Provider initials render as a fixed circle, and `scripts/verify.sh` finds Hermes' own python.
 
-![Used-view detail](docs/screenshots/vista-usado.png)
+![Quota & Usage panel](docs/screenshots/vista-usado.png)
 
 ## What it shows
 
